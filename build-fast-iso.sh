@@ -22,10 +22,10 @@ Usage: sudo ./build-fast-iso.sh [OPTIONS]
 Build a fast, Omarchy-style offline mainline CachyOS ISO.
 
 Options:
-  --desktop <cosmic|plasma|minimal>   Desktop stack to bake into rootfs.sfs (default: cosmic)
-  --tier <x86_64|v3|v4|znver4>        CachyOS package tier for rootfs.sfs (default: x86_64 universal)
-  --clean-cache                       Wipe pkg-cache/ before downloading packages
-  -h, --help                          Show this help message
+  --desktop <cosmic|plasma|minimal>       Desktop stack to bake into rootfs.sfs (default: cosmic)
+  --tier <x86_64|v3|v4|znver4|auto>       CachyOS package tier (default: x86_64 universal; 'auto' matches host CPU)
+  --clean-cache                           Wipe pkg-cache/ before downloading packages
+  -h, --help                              Show this help message
 EOF
 }
 
@@ -61,30 +61,51 @@ case "$DESKTOP" in
         ;;
 esac
 
+detect_host_tier() {
+    local ld_help cpuinfo
+    ld_help="$(/usr/lib/ld-linux-x86-64.so.2 --help 2>/dev/null || true)"
+    cpuinfo="$(cat /proc/cpuinfo 2>/dev/null || true)"
+    if grep -q "x86-64-v4 (supported" <<<"$ld_help"; then
+        if grep -q "AuthenticAMD" <<<"$cpuinfo" && grep -qw "avx512f" <<<"$cpuinfo"; then
+            echo "znver4"
+        else
+            echo "v4"
+        fi
+    elif grep -q "x86-64-v3 (supported" <<<"$ld_help"; then
+        echo "v3"
+    else
+        echo "x86_64"
+    fi
+}
+
+if [[ "$TIER" == "auto" ]]; then
+    TIER="$(detect_host_tier)"
+    echo "==> Auto-detected host CachyOS CPU tier: ${TIER}"
+fi
+
 case "$TIER" in
     x86_64|v3|v4|znver4) ;;
     *)
-        echo "ERROR: Unsupported --tier '${TIER}' (expected: x86_64, v3, v4, znver4)." >&2
+        echo "ERROR: Unsupported --tier '${TIER}' (expected: x86_64, v3, v4, znver4, auto)." >&2
         exit 1
         ;;
 esac
 
 if (( EUID != 0 )); then
-    echo "Please run as root (e.g. sudo ./build-fast-iso.sh)." >&2
-    exit 1
+    exec sudo "$0" "$@"
 fi
 
-# Verify host tools without ever doing an unsafe partial upgrade (pacman -Sy <pkg>)
+# Verify host tools and safely auto-install missing ones via full sync+upgrade (never partial -Sy)
 echo "==> Checking host build dependencies..."
 MISSING_CMDS=()
 for cmd in mkarchiso mksquashfs unsquashfs pacstrap arch-chroot repo-add xorriso mkfs.fat mcopy getcap; do
     command -v "$cmd" >/dev/null 2>&1 || MISSING_CMDS+=("$cmd")
 done
 if (( ${#MISSING_CMDS[@]} > 0 )); then
-    echo "ERROR: Missing required host commands: ${MISSING_CMDS[*]}" >&2
-    echo "Install them cleanly with:" >&2
-    echo "  sudo pacman -Syu --needed archiso mkinitcpio-archiso squashfs-tools grub arch-install-scripts pacman-contrib dosfstools mtools libisoburn libcap" >&2
-    exit 1
+    echo "==> Installing missing host build tools (${MISSING_CMDS[*]})..."
+    pacman -Syu --needed --noconfirm \
+        archiso mkinitcpio-archiso squashfs-tools grub \
+        arch-install-scripts pacman-contrib dosfstools mtools libisoburn libcap
 fi
 
 BUILD_START=$(date +%s)
@@ -202,10 +223,13 @@ mapfile -t DRIVER_PKGS < <(grep -vE '^\s*(#|$)' "${PKG_DIR}/drivers-chwd.txt")
 echo "==> [1/4] Building pre-installed CachyOS ${DESKTOP_LABEL} (${TIER}) rootfs (${#TARGET_PKGS[@]} top-level packages)..."
 pacstrap -C "${TARGET_CONF}" "${TARGET_ROOTFS}" "${TARGET_PKGS[@]}"
 
-echo "    Installing post-install helper tools (cachyos-sync-tier, cachyos-baseline)..."
-install -d -m 755 "${TARGET_ROOTFS}/usr/local/bin"
+echo "    Installing post-install helpers & zero-touch first-boot service..."
+install -d -m 755 "${TARGET_ROOTFS}/usr/local/bin" "${TARGET_ROOTFS}/usr/lib/systemd/system"
 install -m 755 "${OVERLAY_DIR}/usr/local/bin/cachyos-sync-tier" "${TARGET_ROOTFS}/usr/local/bin/cachyos-sync-tier"
 install -m 755 "${OVERLAY_DIR}/usr/local/bin/cachyos-baseline"  "${TARGET_ROOTFS}/usr/local/bin/cachyos-baseline"
+install -m 755 "${OVERLAY_DIR}/usr/local/bin/cachyos-firstboot" "${TARGET_ROOTFS}/usr/local/bin/cachyos-firstboot"
+install -m 644 "${OVERLAY_DIR}/usr/lib/systemd/system/cachyos-firstboot.service" \
+    "${TARGET_ROOTFS}/usr/lib/systemd/system/cachyos-firstboot.service"
 
 echo "    Pre-generating en_US.UTF-8 locale inside target rootfs..."
 sed -i 's/^#\(en_US\.UTF-8 UTF-8\)/\1/' "${TARGET_ROOTFS}/etc/locale.gen"

@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# cachyos-firstboot: Zero-touch one-shot first-boot finalizer.
+# Runs silently ONCE as soon as the installed system gets internet connectivity:
+#   1. Auto-detects local timezone if installed offline with default UTC (TZ_AUTO=1)
+#   2. Ranks fastest CachyOS & Arch mirrors (cachyos-rate-mirrors)
+#   3. Enables Flathub remote for COSMIC Store / Discover / Flatpak
+#   4. Runs optional user-provided /usr/local/bin/cachyos-user-postinstall hook
+# Never touches pacman's DB lock so the user can install/update apps immediately.
+set -Eeuo pipefail
+
+DONE_MARKER="/var/lib/cachyos-fast-firstboot.done"
+ENV_FILE="/etc/cachyos-fast-install.env"
+
+[[ -f "$DONE_MARKER" ]] && exit 0
+
+echo "cachyos-firstboot: waiting for internet connectivity..."
+online=0
+for _ in $(seq 1 30); do
+    if curl -fsS --max-time 3 https://cdn77.cachyos.org/ >/dev/null 2>&1 || \
+       curl -fsS --max-time 3 https://archlinux.org/ >/dev/null 2>&1; then
+        online=1
+        break
+    fi
+    sleep 2
+done
+
+if (( ! online )); then
+    echo "cachyos-firstboot: still offline; will retry on next boot."
+    exit 0
+fi
+
+# 1. Auto-detect local timezone if installed offline with auto-UTC default
+TZ_AUTO=0
+if [[ -f "$ENV_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$ENV_FILE"
+fi
+if [[ "${TZ_AUTO:-0}" == "1" ]]; then
+    detected_tz="$(curl -fsS --max-time 4 https://ipapi.co/timezone 2>/dev/null || true)"
+    if [[ -z "$detected_tz" || ! -f "/usr/share/zoneinfo/${detected_tz}" ]]; then
+        detected_tz="$(curl -fsS --max-time 4 https://worldtimeapi.org/api/ip 2>/dev/null | jq -r '.timezone // empty' 2>/dev/null || true)"
+    fi
+    if [[ -n "$detected_tz" && -f "/usr/share/zoneinfo/${detected_tz}" ]]; then
+        echo "cachyos-firstboot: setting auto-detected timezone -> ${detected_tz}"
+        timedatectl set-timezone "$detected_tz" 2>/dev/null || ln -sf "/usr/share/zoneinfo/${detected_tz}" /etc/localtime
+    fi
+fi
+
+# 2. Rank fastest CachyOS & Arch mirrors
+if command -v cachyos-rate-mirrors >/dev/null 2>&1; then
+    echo "cachyos-firstboot: ranking fastest CachyOS & Arch mirrors..."
+    cachyos-rate-mirrors || true
+fi
+
+# 3. Enable Flathub remote so COSMIC Store / Discover work out of the box
+if command -v flatpak >/dev/null 2>&1; then
+    echo "cachyos-firstboot: configuring Flathub remote..."
+    flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo || true
+fi
+
+# 4. Run optional user-supplied post-install hook (copied from USB cachyos-postinstall.sh)
+if [[ -x /usr/local/bin/cachyos-user-postinstall ]]; then
+    echo "cachyos-firstboot: running user post-install hook..."
+    /usr/local/bin/cachyos-user-postinstall || true
+fi
+
+mkdir -p "$(dirname "$DONE_MARKER")"
+date -Iseconds > "$DONE_MARKER"
+echo "cachyos-firstboot: first-boot automation complete!"

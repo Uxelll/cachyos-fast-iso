@@ -1,0 +1,13 @@
+[Unit]
+Description=CachyOS Fast Install Zero-Touch First-Boot Setup
+After=network-online.target systemd-resolved.service
+Wants=network-online.target
+ConditionPathExists=!/var/lib/cachyos-fast-firstboot.done
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/cachyos-firstboot
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

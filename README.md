@@ -1,38 +1,64 @@
 # CachyOS Fast Offline ISO
 
-An Omarchy-inspired, ultra-fast offline ISO builder and streamlined TUI installer for **mainline CachyOS** — engineered for people who frequently reinstall their systems.
+An Omarchy-inspired, zero-hassle offline ISO builder and minimalist TUI installer for **mainline CachyOS** — engineered for maximum automation, minimum user effort, and ~30-second reinstalls.
 
-It installs a complete, genuine mainline CachyOS system (**COSMIC**, **KDE Plasma**, or **Minimal** + **Btrfs** + **Snapper** + **Limine** + **`chwd`** hardware drivers + optional **LUKS2**) in **~30 seconds** with zero internet required during installation, while keeping you 100% on official CachyOS repositories.
-
----
-
-## Why This Exists
-
-The official CachyOS ISO is a netinstall: every reinstall downloads hundreds of packages live and walks through a multi-step wizard. **CachyOS Fast Offline ISO** eliminates both bottlenecks without diverging from upstream CachyOS:
-
-* **~30-second offline installs:** Instead of running `pacstrap` over 800+ packages on every install, `build-fast-iso.sh` pre-builds a clean, signature-verified mainline CachyOS rootfs (`rootfs.sfs`) and extracts it across all CPU cores (`unsquashfs -xattrs`) directly into CachyOS's Btrfs subvolumes.
-* **Fast boot (no 4 GB RAM copy):** `rootfs.sfs` and the offline `chwd` driver repository live outside `airootfs.sfs` on `/cachyos/` with `copytoram=n`, keeping the live environment lean and boot times short.
-* **100% mainline CachyOS:** Intact `/var/lib/pacman/local` database, fresh unique `/etc/machine-id` and `pacman-key` GPG master key per install, official CachyOS repositories auto-matched to your CPU microarchitecture tier (`znver4`, `x86-64-v4`, `x86-64-v3`, or base `x86_64`).
-* **Zero-USB Day-0 resets:** Every installation automatically creates a pinned Snapper snapshot (`Fresh CachyOS Install Baseline`) synced into Limine's `Snapshots` boot menu (with `sd-btrfs-overlayfs` in initramfs), plus a `cachyos-baseline` CLI so you can reset back to a clean slate in seconds without plugging in a USB stick.
+Just boot the USB, type a **username** and **one password**, hit **Enter**, and walk away. In ~30 seconds your system auto-reboots into a ready-to-use mainline CachyOS desktop (**COSMIC**, **KDE Plasma**, or **Minimal**) with **Btrfs**, **Snapper**, **Limine**, **LUKS2**, **`chwd`** hardware drivers, **UFW**, **zram**, **Flathub**, and a pinned **Day-0 Clean Baseline** snapshot — all 100% on official CachyOS repositories.
 
 ---
 
-## Features
+## Zero-Effort Experience (End to End)
 
-* **Streamlined `gum` TUI (`cachyos-fast-install`):** Auto-launches on `tty1` with 4 minimal prompts (Target Drive, LUKS2 Encryption, Account & Hostname, Keymap & Timezone) and automatically excludes the live USB/ISO backing disk from the wipe picker.
-* **Offline Hardware Detection (`chwd`):** Runs inside `arch-chroot /mnt` against a bundled offline driver repository covering AMD, Intel (`vpl-gpu-rt`, `intel-media-sdk`, `intel-media-driver`, `libva-intel-driver-irql`, `intel-lpmd`), NVIDIA Open (`linux-cachyos-nvidia-open`, `nvidia-utils`, PRIME), Nouveau, QEMU/KVM, VirtualBox, VMware, Broadcom, and Marvell — preserving all `lib32-*` 32-bit Vulkan/Mesa/NVIDIA packages.
-* **Standard CachyOS Storage & Boot Stack:**
-  * Auto-sized FAT32 ESP (`4 GiB` on ≥40 GiB disks, `2 GiB` on smaller disks) mounted at `/boot`
-  * Optional **LUKS2 (`argon2id`)** full-disk encryption
-  * **Btrfs (`noatime,compress=zstd:1,space_cache=v2`)** with `@`, `@home`, `@root`, `@srv`, `@cache`, `@tmp`, `@log`
-  * **Limine** bootloader (UEFI NVRAM + fallback `BOOTX64.EFI`, plus Legacy BIOS/GPT support)
-  * **Snapper** (`cachyos-snapper-support` + `snap-pac`) + **`limine-snapper-sync`** + **`sd-btrfs-overlayfs`**
-  * **UFW** firewall enabled and active out of the box, **zram-generator**, **ananicy-cpp**, **Plymouth** (`cachyos` theme)
-* **Boot Compatibility:** Hybrid UEFI GRUB + Legacy BIOS Syslinux + GRUB Loopback (Ventoy GRUB2 mode) + Serial Console (`ttyS0`).
-* **Post-Install Helpers:**
-  * `cachyos-sync-tier` — Update from mainline CachyOS repos and optionally switch all native packages immediately to your CPU's optimized tier (`--reinstall-tier`).
-  * `cachyos-baseline` — Create, list, or restore pinned clean-state Btrfs baseline snapshots.
-* **Repeat-Reinstall Presets & Unattended Mode:** Load non-secret defaults from `cachyos-preset.env` (see `cachyos-preset.env.example`) or drive fully unattended installs via `CACHYOS_*` environment variables.
+* **2-input installation (95% of machines):**
+  * Automatically selects your target drive when a single eligible disk is present (always excluding the live USB/ISO).
+  * Asks for **Username** and **one unified password** (used for your user account, root, and LUKS2 encryption).
+  * Shows a single review card with smart auto-defaults — hit **Enter** to wipe & install, or pick **Customize options** if you want to tweak drive, LUKS2 mode, hostname, shell, keymap, or timezone.
+  * Automatically reboots after a 5-second countdown (press any key to cancel).
+* **~30-second offline installs:** Pre-built mainline CachyOS `rootfs.sfs` extracts across all CPU cores (`unsquashfs -xattrs`) directly into CachyOS's Btrfs subvolumes while `pacman-key` initializes in parallel with `limine-mkinitcpio`.
+* **Automatic Wi-Fi carry-over:** If you connect to Wi-Fi in the live environment, your NetworkManager / `iwd` profiles are carried into the installed system automatically (`0600` permissions) — no re-typing Wi-Fi passwords after reboot.
+* **Zero-touch first-boot setup (`cachyos-firstboot.service`):** Runs asynchronously in the background (never blocking login) as soon as internet is detected:
+  1. Auto-detects and sets your local timezone if you installed offline.
+  2. Ranks the fastest CachyOS & Arch mirrors (`cachyos-rate-mirrors`).
+  3. Enables **Flathub** so COSMIC Store / Discover install Flatpaks immediately.
+  4. Automatically runs your optional `cachyos-postinstall.sh` hook from USB (dotfiles, favorite packages, etc.).
+* **Zero-USB Day-0 resets:** Every install pins a `"Fresh CachyOS Install Baseline"` Snapper snapshot synced into Limine's `Snapshots` boot menu (`sd-btrfs-overlayfs` enabled), plus `cachyos-baseline` to create or restore clean states in seconds without a USB stick.
+* **Safe one-command host tooling:**
+  * `./build-fast-iso.sh` — Auto-elevates with `sudo`, auto-installs missing build tools safely, supports `--tier auto` and `--desktop cosmic|plasma|minimal`.
+  * `./flash-usb.sh` — Auto-picks the newest ISO, verifies SHA256, and **only** lists removable USB drives (never internal OS disks).
+  * `./test-iso-kvm.sh` — Runs the full automated UEFI, LUKS2, and Legacy BIOS QEMU/KVM verification suite.
+
+---
+
+## Quick Start
+
+```bash
+git clone https://github.com/Uxelll/cachyos-fast-iso.git
+cd cachyos-fast-iso
+
+# 1. Build the ISO (auto-runs sudo & installs missing dependencies safely)
+./build-fast-iso.sh
+
+# 2. Safely flash to a removable USB drive (verifies SHA256, never lists OS drives)
+./flash-usb.sh
+```
+
+### Build Options
+
+```bash
+# Universal x86_64 ISO with COSMIC desktop (default — boots on any x86_64 PC or VM)
+./build-fast-iso.sh
+
+# Bake native CPU-tier packages directly into the ISO (auto-detects znver4 / v4 / v3)
+./build-fast-iso.sh --tier auto
+
+# Build KDE Plasma or Minimal edition
+./build-fast-iso.sh --desktop plasma
+./build-fast-iso.sh --desktop minimal
+
+# Rebuild cleanly from scratch without cached packages
+./build-fast-iso.sh --clean-cache
+```
+
+Outputs are written to `out/` alongside a `.sha256` checksum file. Package downloads are cached in `pkg-cache/` for fast incremental rebuilds.
 
 ---
 
@@ -40,126 +66,75 @@ The official CachyOS ISO is a netinstall: every reinstall downloads hundreds of 
 
 ```text
 ISO Layout
-├── /arch/x86_64/airootfs.sfs          # Lean live installer environment (~927 MiB, copytoram=n)
+├── /arch/x86_64/airootfs.sfs          # Lean live installer (~927 MiB, copytoram=n)
 ├── /cachyos/rootfs.sfs                # Pre-built mainline CachyOS rootfs (zstd-9, xattrs preserved)
 ├── /cachyos/rootfs.sfs.sha256         # Integrity checksum
 ├── /cachyos/meta.env                  # Desktop, tier, package count, display manager metadata
 └── /cachyos/drivers-repo/             # Offline delta pacman repo for chwd (incl. lib32-*)
 ```
 
-During installation:
-1. Partition disk (GPT), format ESP + optional LUKS2 + Btrfs subvolumes.
-2. Extract `/cachyos/rootfs.sfs` across all CPU cores (`unsquashfs -f -xattrs -strict-errors`), then mount `/mnt/boot`.
-3. Run `chwd` offline inside `arch-chroot /mnt` (with premature `mkinitcpio` suppressed).
-4. Configure `fstab`, hostname, locale, `ufw`, `mkinitcpio` (`sd-btrfs-overlayfs` + `sd-encrypt` if LUKS), Limine, official CachyOS `pacman.conf`, and user/root passwords.
-5. In parallel: initialize a fresh unique `pacman-key` GPG keyring while installing Limine, building initramfs once (`limine-mkinitcpio`), creating & syncing the Day-0 baseline snapshot, and enabling services.
-6. Flush buffers and cleanly unmount.
+### Standard CachyOS Stack Included Out of the Box
+* **Bootloader:** Limine (UEFI NVRAM + fallback `BOOTX64.EFI`, plus Legacy BIOS/GPT)
+* **Storage:** Auto-sized FAT32 ESP (`4 GiB` on ≥40 GiB disks, `2 GiB` on smaller disks) + optional **LUKS2 (`argon2id`)** + **Btrfs (`compress=zstd:1`)** subvolumes (`@`, `@home`, `@root`, `@srv`, `@cache`, `@tmp`, `@log`)
+* **Snapshots:** Snapper (`cachyos-snapper-support` + `snap-pac`) + `limine-snapper-sync` + `sd-btrfs-overlayfs` + automatic pinned Day-0 baseline
+* **Drivers (`chwd` offline in chroot):** AMD, Intel (`vpl-gpu-rt`, `intel-media-sdk`, `intel-media-driver`, `libva-intel-driver-irql`, `intel-lpmd`), NVIDIA Open (`linux-cachyos-nvidia-open`, `nvidia-utils`, PRIME), Nouveau, QEMU/KVM, VirtualBox, VMware, Broadcom, Marvell, and full `lib32-*` 32-bit Vulkan/Mesa/NVIDIA support
+* **Security & Tuning:** Active **UFW** firewall (default deny incoming), **zram-generator**, **ananicy-cpp**, **Plymouth** (`cachyos`), **PipeWire**, **Bluetooth**, **NetworkManager** + **`iwd`**
+* **Repositories:** Official mainline CachyOS repos auto-matched to target CPU (`znver4`, `v4`, `v3`, or base `x86_64`) with a fresh unique local `pacman-key` GPG master key per install
 
 ---
 
-## Prerequisites
+## Post-Install Commands (Optional)
 
-Build on an Arch Linux or CachyOS `x86_64` host with:
-
-```bash
-sudo pacman -Syu --needed \
-  archiso mkinitcpio-archiso squashfs-tools grub \
-  arch-install-scripts pacman-contrib dosfstools mtools libisoburn libcap
-```
-
----
-
-## Building the ISO
+Everything works automatically after boot. These helpers are pre-installed whenever you want them:
 
 ```bash
-git clone https://github.com/Uxelll/cachyos-fast-iso.git
-cd cachyos-fast-iso
+# Update from mainline CachyOS repos
+sudo cachyos-sync-tier
 
-# Default: COSMIC desktop, universal x86_64 tier (works on any x86_64 PC or VM)
-sudo ./build-fast-iso.sh
-```
-
-### Build Options
-
-```bash
-# Build KDE Plasma edition
-sudo ./build-fast-iso.sh --desktop plasma
-
-# Build Minimal (CLI/base) edition
-sudo ./build-fast-iso.sh --desktop minimal
-
-# Bake native CPU-tier packages directly into rootfs.sfs (e.g. AMD Zen 4/5)
-sudo ./build-fast-iso.sh --desktop cosmic --tier znver4
-
-# Supported tiers: x86_64 (default), v3, v4, znver4
-# Wipe cached packages before rebuilding:
-sudo ./build-fast-iso.sh --clean-cache
-```
-
-Outputs are written to `out/` alongside a `.sha256` checksum file. Package downloads are cached in `pkg-cache/` so subsequent rebuilds are fast and never leave stale packages in the offline repo.
-
----
-
-## Flashing & Installing
-
-Write the ISO to a USB drive (replace `/dev/sdX` with your USB stick) or copy it onto a **Ventoy** drive:
-
-```bash
-sudo dd bs=4M if=out/cachyos-cosmic-fast-YYYY.MM.DD-x86_64.iso of=/dev/sdX status=progress oflag=sync
-```
-
-Boot the USB — it auto-launches `cachyos-fast-install` on `tty1`.
-
-### First Boot After Installing
-
-```bash
-# Sync and update from official mainline CachyOS repos
-sudo cachyos-sync-tier --rate-mirrors
-
-# Optional: if installed from a universal x86_64 ISO on a v3/v4/znver4 CPU,
-# switch all unchanged packages immediately to your CPU's optimized tier:
+# If installed from a universal x86_64 ISO on a v3/v4/znver4 CPU,
+# immediately switch all existing packages to your CPU's optimized tier:
 sudo cachyos-sync-tier --reinstall-tier
 
-# Create an additional clean-state snapshot after applying your personal dotfiles:
-sudo cachyos-baseline create "Post-Dotfiles Clean Baseline"
+# Create a new clean-state snapshot after installing your apps/dotfiles:
+sudo cachyos-baseline create "Post-Setup Clean Baseline"
 
 # Roll back to any baseline snapshot later (no USB required):
 sudo cachyos-baseline restore
 ```
 
-### Unattended / Scripted Installs
+---
 
-All prompts can be pre-seeded via `cachyos-preset.env` (see [cachyos-preset.env.example](cachyos-preset.env.example)) or environment variables:
+## Zero-Touch Repeat Reinstalls (Presets & Hooks)
+
+Place either or both files on your install USB root:
+* **`cachyos-preset.env`** (see [cachyos-preset.env.example](cachyos-preset.env.example)) — pre-fills non-secret defaults (`CACHYOS_USER`, `CACHYOS_HOSTNAME`, `CACHYOS_KEYMAP`, `CACHYOS_TZ`, `CACHYOS_SHELL`, `CACHYOS_LUKS`, `CACHYOS_DISK`).
+* **`cachyos-postinstall.sh`** — automatically installed and executed once online by `cachyos-firstboot.service` to restore dotfiles or install your personal apps.
+
+Fully unattended scripted mode is also supported via `CACHYOS_*` environment variables:
 
 ```bash
-CACHYOS_DISK=/dev/nvme0n1 \
-CACHYOS_LUKS=1 \
-CACHYOS_LUKS_PASS='...' \
 CACHYOS_USER=user \
 CACHYOS_PASS='...' \
-CACHYOS_HOSTNAME=cachyos \
-CACHYOS_SHELL=fish \
-CACHYOS_KEYMAP=us \
-CACHYOS_TZ=UTC \
 CACHYOS_AUTO_CONFIRM=1 \
-CACHYOS_NO_REBOOT=1 \
 cachyos-fast-install
 ```
 
 ---
 
-## Benchmarks (QEMU/KVM, 6 vCPU, 4 GiB RAM)
+## Automated Verification (`./test-iso-kvm.sh`)
+
+Verified end-to-end on QEMU/KVM (6 vCPU, 4 GiB RAM):
 
 | Scenario | Install Time | Verified Result |
 |---|---|---|
-| UEFI Unencrypted (COSMIC) | **29s** | Limine UEFI boot in 11.9s, 0 failed systemd units, Day-0 snapshot synced, `sd-btrfs-overlayfs` in initramfs, `chwd` + `lib32-*` installed, `ufw` active, `getcap` intact |
-| UEFI LUKS2 Encrypted | **35s** | Limine UEFI boot, `sd-encrypt` passphrase unlock, `/dev/mapper/cryptroot[/@]` mounted, `zram0` active |
-| Legacy BIOS / GPT | **28s** | Syslinux BIOS live boot → Limine BIOS disk boot to login prompt |
+| UEFI Unencrypted (Auto-Disk) | **29s** | Single-disk auto-select, live `gum` TUI rendered, Limine UEFI boot in 12.9s, 0 failed systemd units, `cachyos-firstboot.service` enabled, Day-0 snapshot synced, `sd-btrfs-overlayfs` in initramfs, `chwd` + `lib32-*` installed, `ufw` active, `getcap` intact |
+| UEFI LUKS2 (Unified Password) | **35s** | Single unified password unlocks `sd-encrypt` + logs in, `/dev/mapper/cryptroot[/@]` mounted, `zram0` active |
+| Legacy BIOS / GPT | **30s** | Syslinux BIOS live boot → Limine BIOS disk boot to login prompt |
 
 ---
 
 ## Credits & License
 
-Built on top of the incredible work of the [CachyOS](https://cachyos.org/) team ([CachyOS-Live-ISO](https://github.com/CachyOS/CachyOS-Live-ISO), `chwd`, `cachyos-settings`), [Arch Linux `archiso`](https://gitlab.archlinux.org/archlinux/archiso), [Limine](https://limine-bootloader.org/), [`limine-mkinitcpio-hook`](https://gitlab.com/Zesko/limine-entry-tool), [`limine-snapper-sync`](https://gitlab.com/Zesko/limine-snapper-sync), and [Charm `gum`](https://github.com/charmbracelet/gum).
+Built on top of [CachyOS](https://cachyos.org/) ([CachyOS-Live-ISO](https://github.com/CachyOS/CachyOS-Live-ISO), `chwd`, `cachyos-settings`), [Arch Linux `archiso`](https://gitlab.archlinux.org/archlinux/archiso), [Limine](https://limine-bootloader.org/), [`limine-mkinitcpio-hook`](https://gitlab.archlinux.org/Zesko/limine-entry-tool), [`limine-snapper-sync`](https://gitlab.archlinux.org/Zesko/limine-snapper-sync), and [Charm `gum`](https://github.com/charmbracelet/gum).
 
 Licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE).

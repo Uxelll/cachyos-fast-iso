@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# CachyOS Fast Offline Installer (v2 — Image-Based Omarchy-Style TUI)
-# Installs genuine mainline CachyOS (Btrfs + Snapper + Limine + chwd) in under a minute.
+# CachyOS Fast Offline Installer (v3 — Zero-Friction Omarchy-Style TUI)
+# Minimal prompts, smart auto-defaults, ~30s offline install, Day-0 baseline snapshot,
+# automatic Wi-Fi carry-over, and zero-touch first-boot automation.
 set -Eeuo pipefail
 
 LOG_FILE="/tmp/cachyos-fast-install.log"
@@ -97,7 +98,6 @@ load_safe_kv() {
             val="${val#\"}" ; val="${val%\"}"
             val="${val#\'}" ; val="${val%\'}"
             if [[ "$allowed" == *" ${key} "* ]]; then
-                # Only apply if not already set in environment
                 if [[ -z "${!key:-}" ]]; then
                     printf -v "$key" '%s' "$val"
                 fi
@@ -106,7 +106,6 @@ load_safe_kv() {
     done < "$file"
 }
 
-# Load build metadata (always overrides defaults)
 if [[ -f "${MEDIA_DIR}/meta.env" ]]; then
     while IFS='=' read -r k v; do
         [[ -z "$k" || "$k" =~ ^# ]] && continue
@@ -121,6 +120,15 @@ fi
 # Load optional quick-reinstall preset (non-secret defaults from USB or /tmp)
 for preset in "${MEDIA_DIR}/cachyos-preset.env" "/run/archiso/bootmnt/cachyos-preset.env" "/tmp/cachyos-preset.env"; do
     load_safe_kv "$preset" CACHYOS_KEYMAP CACHYOS_TZ CACHYOS_USER CACHYOS_HOSTNAME CACHYOS_SHELL CACHYOS_LUKS CACHYOS_DISK
+done
+
+# Optional user post-install hook from USB
+USER_POSTINSTALL_HOOK=""
+for hook in "${MEDIA_DIR}/cachyos-postinstall.sh" "/run/archiso/bootmnt/cachyos-postinstall.sh" "/tmp/cachyos-postinstall.sh"; do
+    if [[ -f "$hook" ]]; then
+        USER_POSTINSTALL_HOOK="$hook"
+        break
+    fi
 done
 
 banner() {
@@ -152,6 +160,15 @@ part_path() {
     fi
 }
 
+normalize_shell() {
+    case "${1:-fish}" in
+        fish|/bin/fish|/usr/bin/fish) echo "/bin/fish" ;;
+        zsh|/bin/zsh|/usr/bin/zsh)    echo "/bin/zsh" ;;
+        bash|/bin/bash|/usr/bin/bash) echo "/bin/bash" ;;
+        *)                            echo "/bin/fish" ;;
+    esac
+}
+
 # Detect physical disk(s) backing the live ISO/USB so we NEVER offer to wipe them
 get_boot_disks() {
     local mnt src backing
@@ -160,7 +177,6 @@ get_boot_disks() {
         mountpoint -q "$mnt" 2>/dev/null || continue
         src="$(findmnt -no SOURCE "$mnt" 2>/dev/null | head -n1 || true)"
         [[ -n "$src" ]] || continue
-        # If mounted from a loop device, also trace its backing file's mountpoint
         if [[ "$src" == /dev/loop* ]]; then
             backing="$(losetup -no BACK-FILE "$src" 2>/dev/null || true)"
             if [[ -n "$backing" ]]; then
@@ -192,6 +208,17 @@ detect_cachyos_arch_tier() {
     else
         echo "base"
     fi
+}
+
+detect_timezone_fast() {
+    local tz=""
+    # Fast 1.5s lookup if already online (Ethernet/Wi-Fi); silently skips when offline
+    tz="$(curl -fsS --max-time 1.5 https://ipapi.co/timezone 2>/dev/null || true)"
+    if [[ -n "$tz" && -f "/usr/share/zoneinfo/${tz}" ]]; then
+        echo "$tz"
+        return 0
+    fi
+    return 1
 }
 
 write_target_pacman_conf() {
@@ -274,7 +301,7 @@ EOF
 }
 
 # ==============================================================================
-# INTERACTIVE CONFIGURATION (Runs directly on real TTY — full gum rendering!)
+# ZERO-FRICTION INTERACTIVE SETUP (Runs on real TTY — full gum rendering!)
 # ==============================================================================
 banner
 
@@ -287,83 +314,62 @@ is_boot_disk() {
     return 1
 }
 
-# --- 1. Target Disk ---
-if [[ -z "${CACHYOS_DISK:-}" ]]; then
-    DISKS=()
-    while IFS= read -r line; do
-        dev="${line%% *}"
-        [[ -z "$dev" ]] && continue
-        is_boot_disk "$dev" && continue
-        DISKS+=("$line")
-    done < <(lsblk -dpno NAME,SIZE,TRAN,MODEL | grep -vE '^/dev/(loop|sr|ram|fd|zram)' | sed 's/  */ /g')
+ELIGIBLE_DISKS=()
+while IFS= read -r line; do
+    dev="${line%% *}"
+    [[ -z "$dev" ]] && continue
+    is_boot_disk "$dev" && continue
+    ELIGIBLE_DISKS+=("$line")
+done < <(lsblk -dpno NAME,SIZE,TRAN,MODEL | grep -vE '^/dev/(loop|sr|ram|fd|zram)' | sed 's/  */ /g')
 
-    if (( ${#DISKS[@]} == 0 )); then
-        echo "ERROR: No eligible target disks found (live boot media excluded)."
+# --- 1. Target Disk (auto-selected when only 1 eligible drive exists!) ---
+DISK_AUTO_SELECTED=0
+if [[ -n "${CACHYOS_DISK:-}" ]]; then
+    DISK="$CACHYOS_DISK"
+elif (( ${#ELIGIBLE_DISKS[@]} == 0 )); then
+    echo "ERROR: No eligible target disks found (live boot media excluded)."
+    exit 1
+elif (( ${#ELIGIBLE_DISKS[@]} == 1 )); then
+    DISK="${ELIGIBLE_DISKS[0]%% *}"
+    DISK_AUTO_SELECTED=1
+else
+    DISK_CHOICE=$(printf '%s\n' "${ELIGIBLE_DISKS[@]}" | gum choose --header "Select target drive (ALL DATA WILL BE WIPED):")
+    DISK="${DISK_CHOICE%% *}"
+fi
+
+validate_disk() {
+    local d="$1"
+    if [[ ! -b "$d" ]]; then
+        echo "ERROR: '$d' is not a valid block device."
         exit 1
     fi
-    DISK_CHOICE=$(printf '%s\n' "${DISKS[@]}" | gum choose --header "1/4  Select target drive (ALL DATA WILL BE WIPED):")
-    DISK="${DISK_CHOICE%% *}"
-else
-    DISK="$CACHYOS_DISK"
-fi
-
-if [[ ! -b "$DISK" ]]; then
-    echo "ERROR: '$DISK' is not a valid block device."
-    exit 1
-fi
-if is_boot_disk "$DISK"; then
-    echo "ERROR: Refusing to wipe '$DISK' because it backs the running live installer!"
-    exit 1
-fi
-
-DISK_BYTES="$(blockdev --getsize64 "$DISK")"
-DISK_GIB=$(( DISK_BYTES / 1073741824 ))
-if (( DISK_GIB < 12 )); then
-    echo "ERROR: Target disk '$DISK' is only ${DISK_GIB} GiB (minimum 12 GiB required)."
-    exit 1
-fi
-if (( DISK_GIB >= 40 )); then
-    ESP_SIZE="+4G"
-    ESP_LABEL="4 GiB"
-else
-    ESP_SIZE="+2G"
-    ESP_LABEL="2 GiB"
-fi
-
-# --- 2. Disk Encryption (LUKS2) ---
-USE_LUKS=0
-LUKS_PASS=""
-if [[ -z "${CACHYOS_LUKS:-}" ]]; then
-    if gum confirm --default=yes "2/4  Enable LUKS2 full-disk encryption (recommended)?"; then
-        USE_LUKS=1
+    if is_boot_disk "$d"; then
+        echo "ERROR: Refusing to wipe '$d' because it backs the running live installer!"
+        exit 1
     fi
-else
-    [[ "${CACHYOS_LUKS}" == "1" || "${CACHYOS_LUKS}" == "yes" ]] && USE_LUKS=1
-fi
-
-if (( USE_LUKS )); then
-    if [[ -n "${CACHYOS_LUKS_PASS:-}" ]]; then
-        LUKS_PASS="$CACHYOS_LUKS_PASS"
+    local bytes gib
+    bytes="$(blockdev --getsize64 "$d")"
+    gib=$(( bytes / 1073741824 ))
+    if (( gib < 12 )); then
+        echo "ERROR: Target disk '$d' is only ${gib} GiB (minimum 12 GiB required)."
+        exit 1
+    fi
+    if (( gib >= 40 )); then
+        ESP_SIZE="+4G"
+        ESP_LABEL="4 GiB"
     else
-        while true; do
-            p1=$(gum input --password --header "Enter LUKS2 disk encryption passphrase:")
-            p2=$(gum input --password --header "Confirm LUKS2 disk encryption passphrase:")
-            if [[ -z "$p1" ]]; then
-                gum style --foreground 196 "Passphrase cannot be empty."
-            elif [[ "$p1" != "$p2" ]]; then
-                gum style --foreground 196 "Passphrases do not match. Try again."
-            else
-                LUKS_PASS="$p1"
-                break
-            fi
-        done
+        ESP_SIZE="+2G"
+        ESP_LABEL="2 GiB"
     fi
-fi
+    DISK_INFO="$(lsblk -dpno SIZE,MODEL "$d" | sed 's/  */ /g')"
+}
 
-# --- 3. User, Password & Hostname ---
+validate_disk "$DISK"
+
+# --- 2. Account & Unified Password (ONE password for user, root & LUKS2!) ---
 if [[ -z "${CACHYOS_USER:-}" ]]; then
     while true; do
-        USERNAME=$(gum input --header "3/4  Username (lowercase):" --placeholder "user" --value "user")
+        USERNAME=$(gum input --header "Username (Enter for 'user'):" --placeholder "user" --value "user")
         if [[ "$USERNAME" =~ ^[a-z_][a-z0-9_-]*$ && "$USERNAME" != "root" ]]; then
             break
         fi
@@ -379,8 +385,8 @@ fi
 
 if [[ -z "${CACHYOS_PASS:-}" ]]; then
     while true; do
-        u1=$(gum input --password --header "Password for '${USERNAME}' (also set for root):")
-        u2=$(gum input --password --header "Confirm password for '${USERNAME}':")
+        u1=$(gum input --password --header "Password for '${USERNAME}' (also used for root & LUKS2 encryption):")
+        u2=$(gum input --password --header "Confirm password:")
         if [[ -z "$u1" ]]; then
             gum style --foreground 196 "Password cannot be empty."
         elif [[ "$u1" != "$u2" ]]; then
@@ -394,87 +400,205 @@ else
     USER_PASS="$CACHYOS_PASS"
 fi
 
-if [[ -z "${CACHYOS_HOSTNAME:-}" ]]; then
-    while true; do
-        HOSTNAME=$(gum input --header "Hostname:" --placeholder "cachyos" --value "cachyos")
-        if [[ "$HOSTNAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*$ ]]; then
-            break
-        fi
-        gum style --foreground 196 "Invalid hostname."
-    done
-else
-    HOSTNAME="$CACHYOS_HOSTNAME"
-    if [[ ! "$HOSTNAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*$ ]]; then
-        echo "ERROR: Invalid CACHYOS_HOSTNAME '${HOSTNAME}'."
-        exit 1
-    fi
+# --- 3. Smart Auto-Defaults (Zero extra prompts unless user clicks Customize!) ---
+USE_LUKS=1
+if [[ -n "${CACHYOS_LUKS:-}" ]]; then
+    case "${CACHYOS_LUKS,,}" in
+        0|no|false|off) USE_LUKS=0 ;;
+        *)              USE_LUKS=1 ;;
+    esac
 fi
 
-USER_SHELL="${CACHYOS_SHELL:-/bin/fish}"
-case "$USER_SHELL" in
-    fish|/bin/fish|/usr/bin/fish) USER_SHELL="/bin/fish" ;;
-    zsh|/bin/zsh|/usr/bin/zsh)    USER_SHELL="/bin/zsh" ;;
-    bash|/bin/bash|/usr/bin/bash) USER_SHELL="/bin/bash" ;;
-    *) USER_SHELL="/bin/fish" ;;
-esac
-
-# --- 4. Keyboard & Timezone ---
-if [[ -z "${CACHYOS_KEYMAP:-}" ]]; then
-    KEYMAP=$(gum choose --header "4/4  Keyboard layout (Enter for 'us'):" \
-        "us" "de" "uk" "fr" "es" "it" "pt" "br-abnt2" "Other (search all)")
-    if [[ "$KEYMAP" == "Other (search all)" ]]; then
-        KEYMAP=$(localectl list-keymaps | gum filter --placeholder "Search keymap (e.g. us, de-latin1)...")
-        KEYMAP="${KEYMAP:-us}"
-    fi
+SEPARATE_LUKS_PASS=0
+if [[ -n "${CACHYOS_LUKS_PASS:-}" ]]; then
+    LUKS_PASS="$CACHYOS_LUKS_PASS"
+    SEPARATE_LUKS_PASS=1
 else
-    KEYMAP="$CACHYOS_KEYMAP"
+    LUKS_PASS="$USER_PASS"
 fi
+
+HOSTNAME="${CACHYOS_HOSTNAME:-cachyos}"
+if [[ ! "$HOSTNAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*$ ]]; then
+    echo "ERROR: Invalid CACHYOS_HOSTNAME '${HOSTNAME}'."
+    exit 1
+fi
+
+USER_SHELL="$(normalize_shell "${CACHYOS_SHELL:-fish}")"
+KEYMAP="${CACHYOS_KEYMAP:-us}"
 loadkeys "$KEYMAP" 2>/dev/null || true
 
-if [[ -z "${CACHYOS_TZ:-}" ]]; then
-    TIMEZONE=$( (echo "UTC"; timedatectl list-timezones 2>/dev/null || find /usr/share/zoneinfo -maxdepth 2 -type f | sed 's|/usr/share/zoneinfo/||') | awk '!seen[$0]++' | gum filter --header "Timezone (Enter for UTC or type city):" --value "UTC")
-    TIMEZONE="${TIMEZONE:-UTC}"
-else
+TZ_AUTO=0
+if [[ -n "${CACHYOS_TZ:-}" && -f "/usr/share/zoneinfo/${CACHYOS_TZ}" ]]; then
     TIMEZONE="$CACHYOS_TZ"
-fi
-if [[ ! -f "/usr/share/zoneinfo/${TIMEZONE}" ]]; then
-    echo "WARNING: Timezone '${TIMEZONE}' not found, falling back to UTC."
-    TIMEZONE="UTC"
+else
+    if detected_tz="$(detect_timezone_fast)"; then
+        TIMEZONE="$detected_tz"
+        TZ_AUTO=0
+    else
+        TIMEZONE="UTC"
+        TZ_AUTO=1
+    fi
 fi
 
 IS_UEFI=0
 [[ -d /sys/firmware/efi/efivars ]] && IS_UEFI=1
 ARCH_TIER="$(detect_cachyos_arch_tier)"
-DISK_INFO="$(lsblk -dpno SIZE,MODEL "$DISK" | sed 's/  */ /g')"
 
-# --- Summary & Final Confirmation ---
-banner
-if has_gum && [[ -t 1 ]]; then
-    gum style --border rounded --border-foreground 212 --padding "1 2" --margin "0 2" \
-        "Target Disk : ${DISK} (${DISK_INFO})" \
-        "Boot Mode   : $( (( IS_UEFI )) && echo "UEFI (Limine, ${ESP_LABEL} ESP)" || echo "BIOS/GPT (Limine, ${ESP_LABEL} /boot)" )" \
-        "Filesystem  : Btrfs (zstd:1) + Snapper + Day-0 Clean Baseline" \
-        "Encryption  : $( (( USE_LUKS )) && echo 'LUKS2 (argon2id)' || echo 'None' )" \
-        "Desktop     : ${BUILD_DESKTOP} (${DM_SERVICE%.service}) · Image ${BUILD_DATE}" \
-        "Account     : ${USERNAME} @ ${HOSTNAME} (shell: ${USER_SHELL})" \
-        "Locale / TZ : Keymap ${KEYMAP} · Timezone ${TIMEZONE}" \
-        "Main Channel: Official CachyOS (${ARCH_TIER})"
-else
-    echo "  Target Disk : ${DISK} (${DISK_INFO})"
-    echo "  Boot Mode   : $( (( IS_UEFI )) && echo "UEFI (Limine, ${ESP_LABEL} ESP)" || echo "BIOS/GPT (Limine, ${ESP_LABEL} /boot)" )"
-    echo "  Encryption  : $( (( USE_LUKS )) && echo 'LUKS2 (argon2id)' || echo 'None' )"
-    echo "  Desktop     : ${BUILD_DESKTOP} (${DM_SERVICE%.service})"
-    echo "  Account     : ${USERNAME} @ ${HOSTNAME} (${USER_SHELL})"
-    echo "  Locale / TZ : ${KEYMAP} / ${TIMEZONE} | Channel: CachyOS (${ARCH_TIER})"
-fi
+# --- Optional Customize Submenu (only shown if user requests it) ---
+customize_menu() {
+    while true; do
+        local luks_desc tz_desc
+        if (( USE_LUKS )); then
+            (( SEPARATE_LUKS_PASS )) && luks_desc="LUKS2 (separate passphrase)" || luks_desc="LUKS2 (same as login password)"
+        else
+            luks_desc="Disabled"
+        fi
+        (( TZ_AUTO )) && tz_desc="${TIMEZONE} (auto-updates once online)" || tz_desc="${TIMEZONE}"
 
-if [[ "${CACHYOS_AUTO_CONFIRM:-0}" != "1" ]]; then
-    if ! gum confirm --default=no --affirmative="WIPE & INSTALL" --negative="Abort" \
-        "Proceed to wipe ${DISK} and install CachyOS?"; then
-        echo "Aborted by user."
-        exit 0
+        local choice
+        choice=$(gum choose --header "Customize install options (all defaults already work out of the box):" \
+            "Done — back to install summary" \
+            "Target Disk   : ${DISK} (${DISK_INFO})" \
+            "Encryption    : ${luks_desc}" \
+            "Hostname      : ${HOSTNAME}" \
+            "Shell         : ${USER_SHELL}" \
+            "Keyboard      : ${KEYMAP}" \
+            "Timezone      : ${tz_desc}")
+
+        case "$choice" in
+            "Done"*)
+                break
+                ;;
+            "Target Disk"*)
+                if (( ${#ELIGIBLE_DISKS[@]} > 1 )); then
+                    local dc
+                    dc=$(printf '%s\n' "${ELIGIBLE_DISKS[@]}" | gum choose --header "Select target drive:")
+                    DISK="${dc%% *}"
+                    DISK_AUTO_SELECTED=0
+                    validate_disk "$DISK"
+                else
+                    gum style --foreground 214 "Only one eligible drive (${DISK}) is available."
+                    sleep 1
+                fi
+                ;;
+            "Encryption"*)
+                local enc_choice
+                enc_choice=$(gum choose --header "Disk encryption mode:" \
+                    "LUKS2 using same password as '${USERNAME}' (Recommended)" \
+                    "LUKS2 with a separate passphrase" \
+                    "No disk encryption")
+                case "$enc_choice" in
+                    "LUKS2 using same"*)
+                        USE_LUKS=1
+                        SEPARATE_LUKS_PASS=0
+                        LUKS_PASS="$USER_PASS"
+                        ;;
+                    "LUKS2 with a separate"*)
+                        USE_LUKS=1
+                        SEPARATE_LUKS_PASS=1
+                        while true; do
+                            local p1 p2
+                            p1=$(gum input --password --header "Enter separate LUKS2 passphrase:")
+                            p2=$(gum input --password --header "Confirm LUKS2 passphrase:")
+                            if [[ -n "$p1" && "$p1" == "$p2" ]]; then
+                                LUKS_PASS="$p1"
+                                break
+                            fi
+                            gum style --foreground 196 "Passphrases empty or do not match. Try again."
+                        done
+                        ;;
+                    "No disk encryption")
+                        USE_LUKS=0
+                        SEPARATE_LUKS_PASS=0
+                        LUKS_PASS=""
+                        ;;
+                esac
+                ;;
+            "Hostname"*)
+                while true; do
+                    local hn
+                    hn=$(gum input --header "Hostname:" --value "$HOSTNAME")
+                    if [[ "$hn" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*$ ]]; then
+                        HOSTNAME="$hn"
+                        break
+                    fi
+                    gum style --foreground 196 "Invalid hostname."
+                done
+                ;;
+            "Shell"*)
+                local sh_choice
+                sh_choice=$(gum choose --header "Default login shell:" "fish" "zsh" "bash")
+                USER_SHELL="$(normalize_shell "$sh_choice")"
+                ;;
+            "Keyboard"*)
+                local km
+                km=$(gum choose --header "Keyboard layout:" "us" "de" "uk" "fr" "es" "it" "pt" "br-abnt2" "Search all...")
+                if [[ "$km" == "Search all..." ]]; then
+                    km=$(localectl list-keymaps | gum filter --placeholder "Search keymap...")
+                fi
+                if [[ -n "$km" ]]; then
+                    KEYMAP="$km"
+                    loadkeys "$KEYMAP" 2>/dev/null || true
+                fi
+                ;;
+            "Timezone"*)
+                local tz_pick
+                tz_pick=$( (echo "UTC"; timedatectl list-timezones 2>/dev/null || find /usr/share/zoneinfo -maxdepth 2 -type f | sed 's|/usr/share/zoneinfo/||') | awk '!seen[$0]++' | gum filter --header "Select timezone:" --value "$TIMEZONE")
+                if [[ -n "$tz_pick" && -f "/usr/share/zoneinfo/${tz_pick}" ]]; then
+                    TIMEZONE="$tz_pick"
+                    TZ_AUTO=0
+                fi
+                ;;
+        esac
+    done
+}
+
+# --- Ready-to-Install Summary Card ---
+while true; do
+    banner
+    LUKS_SUMMARY="None"
+    if (( USE_LUKS )); then
+        (( SEPARATE_LUKS_PASS )) && LUKS_SUMMARY="LUKS2 argon2id (separate passphrase)" || LUKS_SUMMARY="LUKS2 argon2id (unified password)"
     fi
-fi
+    TZ_SUMMARY="$TIMEZONE"
+    (( TZ_AUTO )) && TZ_SUMMARY="${TIMEZONE} (auto-detects on first online boot)"
+    DISK_NOTE=""
+    (( DISK_AUTO_SELECTED )) && DISK_NOTE=" [auto-selected]"
+
+    if has_gum && [[ -t 1 ]]; then
+        gum style --border rounded --border-foreground 212 --padding "1 2" --margin "0 2" \
+            "Target Disk : ${DISK} (${DISK_INFO})${DISK_NOTE}" \
+            "Boot Mode   : $( (( IS_UEFI )) && echo "UEFI (Limine, ${ESP_LABEL} ESP)" || echo "BIOS/GPT (Limine, ${ESP_LABEL} /boot)" )" \
+            "Filesystem  : Btrfs (zstd:1) + Snapper + Day-0 Clean Baseline" \
+            "Encryption  : ${LUKS_SUMMARY}" \
+            "Desktop     : ${BUILD_DESKTOP} (${DM_SERVICE%.service}) · Image ${BUILD_DATE}" \
+            "Account     : ${USERNAME} @ ${HOSTNAME} (shell: ${USER_SHELL})" \
+            "Locale / TZ : Keymap ${KEYMAP} · Timezone ${TZ_SUMMARY}" \
+            "Main Channel: Official CachyOS (${ARCH_TIER}) · Auto first-boot setup"
+    else
+        echo "  Target Disk : ${DISK} (${DISK_INFO})${DISK_NOTE}"
+        echo "  Boot Mode   : $( (( IS_UEFI )) && echo "UEFI (Limine, ${ESP_LABEL} ESP)" || echo "BIOS/GPT (Limine, ${ESP_LABEL} /boot)" )"
+        echo "  Encryption  : ${LUKS_SUMMARY}"
+        echo "  Desktop     : ${BUILD_DESKTOP} (${DM_SERVICE%.service})"
+        echo "  Account     : ${USERNAME} @ ${HOSTNAME} (${USER_SHELL})"
+        echo "  Locale / TZ : ${KEYMAP} / ${TZ_SUMMARY} | Channel: CachyOS (${ARCH_TIER})"
+    fi
+
+    if [[ "${CACHYOS_AUTO_CONFIRM:-0}" == "1" ]]; then
+        break
+    fi
+
+    ACTION=$(gum choose --header "WARNING: All data on ${DISK} will be permanently erased." \
+        "WIPE ${DISK} & INSTALL NOW" \
+        "Customize options" \
+        "Abort")
+
+    case "$ACTION" in
+        "WIPE "*)     break ;;
+        "Customize"*) customize_menu ;;
+        *)            echo "Aborted by user."; exit 0 ;;
+    esac
+done
 
 # ==============================================================================
 # NON-INTERACTIVE INSTALL PIPELINE (Logged synchronously to LOG_FILE)
@@ -565,7 +689,7 @@ run_install() {
         # Use /var/tmp/.cachyos-install (NOT /run, which arch-chroot overlays with host /run!)
         local stage_in="/var/tmp/.cachyos-install"
         local stage_out="/mnt${stage_in}"
-        mkdir -p "${stage_out}/drivers-repo" "${stage_out}/chwd-bin"
+        mkdir -p "${stage_out}/drivers-repo" "${stage_out}/chwd-bin" "${stage_out}/pkg-cache"
         mount --bind "$DRIVERS_REPO" "${stage_out}/drivers-repo"
 
         # Include [multilib] pointing to empty-multilib DB so chwd's check_on_multilib() keeps all lib32-* packages!
@@ -606,19 +730,19 @@ EOF
 
         local chwd_ok=0
         if arch-chroot /mnt env PATH="${stage_in}/chwd-bin:/usr/local/sbin:/usr/local/bin:/usr/bin" \
-            chwd -a --pmconfig "${stage_in}/pacman-drivers.conf" --pmcachedir "${stage_in}/drivers-repo"; then
+            chwd -a --pmconfig "${stage_in}/pacman-drivers.conf" --pmcachedir "${stage_in}/pkg-cache"; then
             chwd_ok=1
         else
             echo "    Full chwd pass encountered an unbundled non-GPU profile; retrying GPU class (0300)..."
             if arch-chroot /mnt env PATH="${stage_in}/chwd-bin:/usr/local/sbin:/usr/local/bin:/usr/bin" \
-                chwd -a 0300 --pmconfig "${stage_in}/pacman-drivers.conf" --pmcachedir "${stage_in}/drivers-repo"; then
+                chwd -a 0300 --pmconfig "${stage_in}/pacman-drivers.conf" --pmcachedir "${stage_in}/pkg-cache"; then
                 chwd_ok=1
             fi
         fi
 
         if (( ! chwd_ok )); then
             echo "    chwd fallback: installing universal Mesa + Vulkan drivers offline..."
-            arch-chroot /mnt pacman --config "${stage_in}/pacman-drivers.conf" --cachedir "${stage_in}/drivers-repo" \
+            arch-chroot /mnt pacman --config "${stage_in}/pacman-drivers.conf" --cachedir "${stage_in}/pkg-cache" \
                 --needed --noconfirm -S mesa lib32-mesa vulkan-icd-loader lib32-vulkan-icd-loader \
                 vulkan-radeon lib32-vulkan-radeon vulkan-intel lib32-vulkan-intel vulkan-swrast
         fi
@@ -636,7 +760,7 @@ EOF
         echo "    WARNING: Offline drivers repo not found; skipping chwd."
     fi
 
-    step_msg "4/6 Configuring fstab, locale, firewall, CachyOS repos & user account..."
+    step_msg "4/6 Configuring fstab, network, firewall, CachyOS repos & user account..."
     genfstab -U /mnt > /mnt/etc/fstab
     if ! grep -q '^tmpfs[[:space:]]\+/tmp' /mnt/etc/fstab; then
         echo "tmpfs /tmp tmpfs defaults,noatime,mode=1777 0 0" >> /mnt/etc/fstab
@@ -651,6 +775,28 @@ EOF
 
     echo "KEYMAP=${KEYMAP}" > /mnt/etc/vconsole.conf
     echo "LANG=en_US.UTF-8" > /mnt/etc/locale.conf
+
+    # Carry over any Wi-Fi credentials configured during live session (zero re-typing on first boot!)
+    if compgen -G "/etc/NetworkManager/system-connections/*.nmconnection" >/dev/null 2>&1; then
+        echo "    Carrying over live NetworkManager Wi-Fi profile(s)..."
+        mkdir -p /mnt/etc/NetworkManager/system-connections
+        cp -a /etc/NetworkManager/system-connections/*.nmconnection /mnt/etc/NetworkManager/system-connections/
+        chmod 600 /mnt/etc/NetworkManager/system-connections/*.nmconnection
+        chown root:root /mnt/etc/NetworkManager/system-connections/*.nmconnection
+    fi
+    if compgen -G "/var/lib/iwd/*.psk" >/dev/null 2>&1; then
+        echo "    Carrying over live iwd Wi-Fi profile(s)..."
+        mkdir -p /mnt/var/lib/iwd
+        cp -a /var/lib/iwd/*.psk /mnt/var/lib/iwd/
+        chmod 600 /mnt/var/lib/iwd/*.psk
+        chown root:root /mnt/var/lib/iwd/*.psk
+    fi
+
+    # Carry over optional user post-install hook from USB
+    if [[ -n "$USER_POSTINSTALL_HOOK" && -f "$USER_POSTINSTALL_HOOK" ]]; then
+        echo "    Installing user post-install hook for first online boot..."
+        install -m 755 "$USER_POSTINSTALL_HOOK" /mnt/usr/local/bin/cachyos-user-postinstall
+    fi
 
     local mk_hooks limine_cmdline
     if (( USE_LUKS )); then
@@ -698,13 +844,14 @@ EOF
     sed -E -i 's/^#(Server = https:)/\1/g' /mnt/etc/pacman.d/mirrorlist 2>/dev/null || true
     write_target_pacman_conf /mnt/etc/pacman.conf "$ARCH_TIER"
 
-    # Record installed tier info for cachyos-sync-tier helper
+    # Record installed tier & timezone metadata for cachyos-firstboot and cachyos-sync-tier
     cat > /mnt/etc/cachyos-fast-install.env <<EOF
 INSTALL_DATE="$(date -Iseconds)"
 IMAGE_BUILD_DATE="${BUILD_DATE}"
 IMAGE_BUILD_TIER="${BUILD_TIER}"
 TARGET_CPU_TIER="${ARCH_TIER}"
 DESKTOP="${BUILD_DESKTOP}"
+TZ_AUTO="${TZ_AUTO}"
 EOF
 
     # Create user & set passwords safely outside heredoc (safe for ALL password characters)
@@ -752,7 +899,7 @@ limine-mkinitcpio
 snapper --no-dbus -c root create --description "Fresh CachyOS Install Baseline" --cleanup-algorithm "" || true
 limine-snapper-sync || true
 
-# Enable standard CachyOS + Desktop services
+# Enable standard CachyOS + Desktop + Zero-Touch First-Boot services
 for svc in \
     NetworkManager.service \
     "${DM_SERVICE}" \
@@ -768,7 +915,8 @@ for svc in \
     fstrim.timer \
     snapper-cleanup.timer \
     limine-snapper-sync.service \
-    cachyos-rate-mirrors.timer; do
+    cachyos-rate-mirrors.timer \
+    cachyos-firstboot.service; do
     systemctl enable "$svc"
 done
 
@@ -802,7 +950,7 @@ run_install 2>&1 | tee -a "$LOG_FILE"
 ELAPSED=$(( $(date +%s) - START_TS ))
 
 # ==============================================================================
-# COMPLETION SCREEN (Back on real TTY — gum renders cleanly!)
+# COMPLETION SCREEN & AUTOMATIC 5s REBOOT (Back on real TTY!)
 # ==============================================================================
 banner
 if has_gum && [[ -t 1 ]]; then
@@ -811,21 +959,27 @@ if has_gum && [[ -t 1 ]]; then
         "" \
         "Main Channel : Official CachyOS (${ARCH_TIER})" \
         "Desktop      : ${BUILD_DESKTOP} (${DM_SERVICE%.service})" \
-        "Snapshot     : Day-0 'Fresh CachyOS Install Baseline' created" \
-        "First Boot   : Run 'sudo cachyos-sync-tier' once online" \
-        "Fast Reset   : Run 'sudo cachyos-baseline restore' anytime (no USB needed!)"
+        "First Boot   : Automatic mirror ranking, timezone & Flathub setup" \
+        "Day-0 Reset  : 'Fresh CachyOS Install Baseline' pinned in Limine" \
+        "Fast Reset   : Run 'sudo cachyos-baseline restore' anytime (no USB!)"
 else
     echo ""
     echo "Installation complete in ${ELAPSED} seconds!"
-    echo "  - Channel  : Official CachyOS (${ARCH_TIER})"
-    echo "  - Desktop  : ${BUILD_DESKTOP}"
-    echo "  - Snapshot : Day-0 'Fresh CachyOS Install Baseline' created"
-    echo "  - Next     : Reboot, remove USB, and run 'sudo cachyos-sync-tier' once online."
+    echo "  - Channel    : Official CachyOS (${ARCH_TIER})"
+    echo "  - Desktop    : ${BUILD_DESKTOP}"
+    echo "  - First Boot : Automatic mirror ranking, timezone & Flathub setup"
+    echo "  - Snapshot   : Day-0 'Fresh CachyOS Install Baseline' pinned in Limine"
 fi
 echo ""
 
 if [[ "${CACHYOS_NO_REBOOT:-0}" != "1" ]]; then
-    if gum confirm --default=yes "Reboot now?"; then
+    echo "Rebooting automatically in 5 seconds (remove USB when screen goes blank)..."
+    echo "Press any key to cancel reboot and drop to shell."
+    if read -r -t 5 -n 1 -s; then
+        echo ""
+        echo "Auto-reboot cancelled. Run 'reboot' whenever you are ready."
+    else
+        echo ""
         reboot
     fi
 fi
