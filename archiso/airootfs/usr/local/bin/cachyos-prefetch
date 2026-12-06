@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# cachyos-prefetch — Idle page-cache warmer & parallel XXH3 integrity verifier.
+# Runs After=cachyos-luks-calibrate.service so USB/RAM reads never interfere
+# with Argon2id benchmarking. On >=6 GiB machines, streams the entire compressed
+# raw Btrfs root image into RAM while verifying every block's XXH3 checksum.
+set -euo pipefail
+
+[[ "${CACHYOS_NO_PREFETCH:-0}" == "1" ]] && exit 0
+grep -qw "cachyos.no_prefetch" /proc/cmdline 2>/dev/null && exit 0
+
+OUT_DIR="/run/cachyos-installer"
+BOOTMNT="/run/archiso/bootmnt/cachyos"
+IMG="${BOOTMNT}/rootfs.btrfs.sfs"
+install -d -m 700 "$OUT_DIR"
+
+mem_avail_kb="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+[[ -n "$mem_avail_kb" ]] || exit 0
+
+# Reserve 2 GiB headroom for live OS + Argon2id arena, or half of RAM on 4 GiB hosts
+half_kb=$(( mem_avail_kb / 2 ))
+headroom_kb=$(( mem_avail_kb - 2097152 ))
+budget_kb=$(( headroom_kb > half_kb ? headroom_kb : half_kb ))
+
+# Warm core installer binaries from airootfs.sfs first (tiny, huge responsiveness win)
+if (( mem_avail_kb > 1536000 )); then
+    for bin in cachyos-image-write btrfs btrfstune sgdisk mkfs.fat cryptsetup \
+               tar zstd limine efibootmgr chwd useradd chpasswd blkid lsblk; do
+        p="$(command -v "$bin" 2>/dev/null || true)"
+        [[ -n "$p" ]] && cat -- "$p" >/dev/null 2>&1 || true
+    done
+fi
+
+(( budget_kb > 262144 )) || exit 0
+spent_kb=0
+
+# Stream & XXH3-verify rootfs.btrfs.sfs into RAM page cache if it fits in budget
+if [[ -f "$IMG" ]]; then
+    img_kb="$(du -k -- "$IMG" | cut -f1)"
+    if (( img_kb <= budget_kb )); then
+        if command -v cachyos-image-write >/dev/null 2>&1; then
+            if cachyos-image-write verify "$IMG" >/dev/null 2>&1; then
+                echo "ok" > "${OUT_DIR}/image.verified"
+            else
+                echo "corrupt" > "${OUT_DIR}/image.corrupt"
+            fi
+        else
+            cat -- "$IMG" >/dev/null 2>&1 || true
+        fi
+        spent_kb=$(( spent_kb + img_kb ))
+    fi
+fi
+
+# Warm matching hardware driver layer if one matches live PCI devices
+if [[ -d "${BOOTMNT}/layers" ]] && command -v chwd >/dev/null 2>&1; then
+    for layer in "${BOOTMNT}/layers"/*.tar.zst; do
+        [[ -f "$layer" ]] || continue
+        l_kb="$(du -k -- "$layer" | cut -f1)"
+        (( spent_kb + l_kb <= budget_kb )) || continue
+        cat -- "$layer" >/dev/null 2>&1 || true
+        spent_kb=$(( spent_kb + l_kb ))
+    done
+fi

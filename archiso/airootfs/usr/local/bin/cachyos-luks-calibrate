@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# cachyos-luks-calibrate — Boot-time LUKS2 Argon2id parameter calibrator.
+# Runs while the user is at the TUI prompt so cryptsetup luksFormat / luksAddKey
+# never stalls for 2-5s running a live PBKDF benchmark during installation.
+set -euo pipefail
+
+OUT_DIR="/run/cachyos-installer"
+OUT_FILE="${OUT_DIR}/luks-calibration.env"
+ITER_TIME="${CACHYOS_LUKS_ITER_TIME:-1000}"
+KEY_SIZE=512
+MAX_MEM=1048576
+
+install -d -m 700 "$OUT_DIR"
+rm -f "$OUT_FILE" "${OUT_FILE}.tmp"
+
+mem_total_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+mem_avail_kb="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+
+# Require >= 4 GiB total RAM and >= 1.5 GiB available so Argon2id calibrates
+# cleanly at the full 1 GiB memory cost without swap or OOM pressure.
+if (( mem_total_kb < 3800000 || mem_avail_kb < 1536000 )); then
+    exit 0
+fi
+
+bench_out="$(LC_ALL=C cryptsetup benchmark --pbkdf argon2id --iter-time "$ITER_TIME" --key-size "$KEY_SIZE" 2>/dev/null || true)"
+line="$(grep -E '^argon2id[[:space:]]+' <<<"$bench_out" | head -n1 || true)"
+[[ -n "$line" ]] || exit 0
+
+# Example: argon2id       6 iterations, 1048576 memory, 4 parallel threads (CPUs) for 512-bit key (requested 1000 ms time)
+if [[ "$line" =~ ^argon2id[[:space:]]+([0-9]+)[[:space:]]+iterations,[[:space:]]+([0-9]+)[[:space:]]+memory,[[:space:]]+([0-9]+)[[:space:]]+parallel ]]; then
+    iters="${BASH_REMATCH[1]}"
+    mem="${BASH_REMATCH[2]}"
+    par="${BASH_REMATCH[3]}"
+else
+    exit 0
+fi
+
+# Only cache full-cost 1 GiB Argon2id calibrations with sane bounds
+if (( iters < 4 || mem != MAX_MEM || par < 1 || par > 4 )); then
+    exit 0
+fi
+
+cpus="$(nproc 2>/dev/null || echo 1)"
+cat > "${OUT_FILE}.tmp" <<EOF
+CAL_ITER=${iters}
+CAL_MEM=${mem}
+CAL_PAR=${par}
+CAL_ITER_TIME=${ITER_TIME}
+CAL_KEY_SIZE=${KEY_SIZE}
+CAL_CPUS=${cpus}
+EOF
+chmod 600 "${OUT_FILE}.tmp"
+mv -f "${OUT_FILE}.tmp" "$OUT_FILE"

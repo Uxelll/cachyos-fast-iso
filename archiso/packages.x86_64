@@ -29,6 +29,7 @@ iwd
 jq
 kbd
 less
+liburing
 limine
 linux-cachyos
 linux-firmware
@@ -61,3 +62,5 @@ usbutils
 vim
 wget
 wireless-regdb
+xxhash
+zstd

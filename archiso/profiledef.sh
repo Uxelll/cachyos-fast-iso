@@ -20,4 +20,9 @@ file_permissions=(
   ["/etc/sudoers.d/g_wheel"]="0:0:440"
   ["/root/.bash_profile"]="0:0:644"
   ["/usr/local/bin/cachyos-fast-install"]="0:0:755"
+  ["/usr/local/bin/cachyos-image-write"]="0:0:755"
+  ["/usr/local/bin/cachyos-luks-calibrate"]="0:0:755"
+  ["/usr/local/bin/cachyos-keyring-early"]="0:0:755"
+  ["/usr/local/bin/cachyos-prefetch"]="0:0:755"
+  ["/usr/local/bin/cachyos-tz-detect"]="0:0:755"
 )

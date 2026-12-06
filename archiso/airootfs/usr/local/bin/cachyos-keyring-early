@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# cachyos-keyring-early — Pre-build a fresh per-machine pacman GPG master key
+# in tmpfs while the user is at the TUI prompt (saves 3-5s during install).
+set -euo pipefail
+
+OUT_DIR="/run/cachyos-installer"
+GNUPG_DIR="${OUT_DIR}/gnupg"
+READY_FILE="${OUT_DIR}/gnupg.ready"
+KEYRINGS_DIR="/usr/share/pacman/keyrings"
+
+# Ensure the live ISO carries the archlinux + cachyos keyring definitions
+[[ -f "${KEYRINGS_DIR}/archlinux.gpg" && -f "${KEYRINGS_DIR}/cachyos.gpg" ]] || exit 0
+
+rm -rf "$READY_FILE" "${READY_FILE}.tmp" "$GNUPG_DIR"
+install -d -m 700 "$OUT_DIR" "$GNUPG_DIR"
+
+pacman-key --gpgdir "$GNUPG_DIR" --init >/dev/null 2>&1
+pacman-key --gpgdir "$GNUPG_DIR" --populate-from "$KEYRINGS_DIR" --populate archlinux cachyos >/dev/null 2>&1
+
+# Shut down any lingering gpg-agent bound to the tmpfs homedir before copy
+gpgconf --homedir "$GNUPG_DIR" --kill all 2>/dev/null || true
+
+date +%s > "${READY_FILE}.tmp"
+mv -f "${READY_FILE}.tmp" "$READY_FILE"

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# cachyos-tz-detect — Async IP timezone lookup at live boot (zero TUI delay).
+set -euo pipefail
+
+OUT_DIR="/run/cachyos-installer"
+install -d -m 700 "$OUT_DIR"
+
+tz="$(curl -fsS --max-time 2.5 https://ipapi.co/timezone 2>/dev/null || true)"
+if [[ -n "$tz" && -f "/usr/share/zoneinfo/${tz}" ]]; then
+    printf '%s\n' "$tz" > "${OUT_DIR}/timezone.tmp"
+    mv -f "${OUT_DIR}/timezone.tmp" "${OUT_DIR}/timezone"
+fi

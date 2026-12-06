@@ -1,0 +1,12 @@
+[Unit]
+Description=CachyOS Hyperdrive: Async IP timezone detection
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/cachyos-tz-detect
+TimeoutStopSec=2
+
+[Install]
+WantedBy=multi-user.target

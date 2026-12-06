@@ -1,0 +1,14 @@
+[Unit]
+Description=CachyOS Hyperdrive: Idle page-cache warm-up & XXH3 image verifier
+After=cachyos-luks-calibrate.service
+ConditionPathExists=/run/archiso/bootmnt/cachyos
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/cachyos-prefetch
+Nice=19
+IOSchedulingClass=idle
+TimeoutStopSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=CachyOS Hyperdrive: Pre-generate per-machine pacman GPG keyring in tmpfs
+After=cachyos-luks-calibrate.service
+ConditionPathExists=/run/archiso/bootmnt/cachyos
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/cachyos-keyring-early
+Nice=10
+TimeoutStartSec=120
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target

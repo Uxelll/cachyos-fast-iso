@@ -134,7 +134,7 @@ def test_uefi_unencrypted_and_audit():
         assert b"[auto-selected]" in buf, "Single-disk auto-selection was not triggered!"
         assert b"couldn't find or create package cache" not in buf, "Unexpected pacman cache warning!"
         for ln in buf.decode(errors="ignore").splitlines():
-            if "Installation complete in" in ln:
+            if "Installation complete in" in ln or "Telemetry" in ln:
                 print(f"  [PASS] {ln.strip()}")
 
         t_boot = time.time()
@@ -178,6 +178,8 @@ def test_uefi_unencrypted_and_audit():
         hit2, buf2 = wait_for(m2, [b"T1_AUDIT_DONE"], buf2, timeout=60, echo=True)
         shutdown_vm(p2, m2)
         assert hit2, "In-OS audit did not complete!"
+        for sub in (b"[/@]", b"[/@home]", b"[/@root]", b"[/@srv]", b"[/@cache]", b"[/@tmp]", b"[/@log]"):
+            assert sub in buf2, f"Missing mounted Btrfs subvolume {sub!r}!"
         assert b"Fresh CachyOS Install Baseline" in buf2
         assert b"10-chwd-qemu.conf" in buf2
         assert b"10-limine-snapper-sync.conf" in buf2
@@ -231,7 +233,7 @@ def test_uefi_luks2_unified():
         shutdown_vm(p, m)
         assert hit and b"T2_RC=0" in buf, f"Test 2 LUKS install failed! tail={buf[-1500:]!r}"
         for ln in buf.decode(errors="ignore").splitlines():
-            if "Installation complete in" in ln:
+            if "Installation complete in" in ln or "Telemetry" in ln:
                 print(f"  [PASS] {ln.strip()}")
 
         p2, m2 = run_vm([
@@ -257,11 +259,12 @@ def test_uefi_luks2_unified():
         os.write(m2, b"exec bash --norc --noprofile\n")
         assert wait_for(m2, [b"bash-"], buf2, timeout=15, echo=False)[0]
         buf2 = b""
-        os.write(m2, b"printf '%s\\n' 'Unified$Pass!42' | sudo -S bash -c 'findmnt -n -o SOURCE /; echo \"T2_AUDIT\"\"_DONE\"; poweroff'\n")
+        os.write(m2, b"printf '%s\\n' 'Unified$Pass!42' | sudo -S bash -c 'findmnt -n -o SOURCE /; echo \"SECTOR_SIZE=$(blockdev --getss /dev/mapper/cryptroot)\"; echo \"T2_AUDIT\"\"_DONE\"; poweroff'\n")
         hit2, buf2 = wait_for(m2, [b"T2_AUDIT_DONE"], buf2, timeout=40, echo=False)
         shutdown_vm(p2, m2)
         assert hit2 and b"/dev/mapper/cryptroot" in buf2
-        print("  [PASS] LUKS2 unified-password login & /dev/mapper/cryptroot verified!")
+        assert b"SECTOR_SIZE=4096" in buf2, f"Expected 4096-byte LUKS2 sectors, got: {buf2!r}"
+        print("  [PASS] LUKS2 unified-password login, 4096B sectors & /dev/mapper/cryptroot verified!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -304,7 +307,7 @@ def test_bios_gpt():
         shutdown_vm(p, m)
         assert hit and b"T3_RC=0" in buf, f"Test 3 BIOS install failed! tail={buf[-1500:]!r}"
         for ln in buf.decode(errors="ignore").splitlines():
-            if "Installation complete in" in ln:
+            if "Installation complete in" in ln or "Telemetry" in ln:
                 print(f"  [PASS] {ln.strip()}")
 
         p2, m2 = run_vm([

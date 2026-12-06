@@ -1,0 +1,17 @@
+[Unit]
+Description=CachyOS Hyperdrive: Calibrate LUKS2 Argon2id in background
+After=local-fs.target
+ConditionPathExists=/run/archiso/bootmnt/cachyos
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cachyos-luks-calibrate
+TimeoutStartSec=30
+TimeoutStopSec=2
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
