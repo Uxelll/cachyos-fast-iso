@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# cachyos-baseline: Clean-state Btrfs snapshot helper for frequent reinstallers.
+# Lets you snapshot your fresh configured state and reset back to it in seconds
+# without even needing a USB drive.
+set -Eeuo pipefail
+
+if (( EUID != 0 )); then
+    exec sudo "$0" "$@"
+fi
+
+cmd="${1:-list}"
+shift || true
+
+case "$cmd" in
+    create)
+        desc="${*:-Clean-State Baseline ($(date +%Y-%m-%d))}"
+        echo "==> Creating pinned Btrfs snapshot: ${desc}"
+        snapper -c root create --description "$desc" --cleanup-algorithm ""
+        if command -v limine-snapper-sync >/dev/null 2>&1; then
+            echo "==> Syncing snapshot into Limine boot menu..."
+            limine-snapper-sync
+        fi
+        echo "Done! Select this snapshot from Limine's 'Snapshots' menu or run 'sudo cachyos-baseline restore'."
+        ;;
+    list)
+        echo "=== Snapper Root Snapshots ==="
+        snapper -c root list
+        if command -v limine-snapper-list >/dev/null 2>&1; then
+            echo ""
+            echo "=== Bootable Limine Snapshot Entries ==="
+            limine-snapper-list || true
+        fi
+        ;;
+    restore)
+        if command -v limine-snapper-restore >/dev/null 2>&1; then
+            exec limine-snapper-restore
+        else
+            echo "ERROR: limine-snapper-restore is not installed." >&2
+            exit 1
+        fi
+        ;;
+    -h|--help|help)
+        cat <<'EOF'
+Usage: sudo cachyos-baseline <command> [args]
+
+Manage clean-state Btrfs snapshots for instant zero-USB system resets.
+
+Commands:
+  create [label]   Create a pinned (never auto-deleted) snapshot & sync to Limine
+  list             Show Snapper snapshots and bootable Limine entries
+  restore          Launch interactive limine-snapper-restore to roll back
+EOF
+        ;;
+    *)
+        echo "Unknown command: $cmd (try 'cachyos-baseline --help')" >&2
+        exit 1
+        ;;
+esac

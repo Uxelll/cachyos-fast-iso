@@ -1,0 +1,831 @@
+#!/usr/bin/env bash
+# CachyOS Fast Offline Installer (v2 — Image-Based Omarchy-Style TUI)
+# Installs genuine mainline CachyOS (Btrfs + Snapper + Limine + chwd) in under a minute.
+set -Eeuo pipefail
+
+LOG_FILE="/tmp/cachyos-fast-install.log"
+CRYPT_NAME="cryptroot"
+MEDIA_MOUNT_TEMP=""
+
+# --- Stateless crash-safe cleanup ---
+cleanup() {
+    local rc=$?
+    set +e
+    if (( rc != 0 )); then
+        if mountpoint -q /mnt/var/tmp/.cachyos-install/drivers-repo 2>/dev/null; then
+            umount -R /mnt/var/tmp/.cachyos-install/drivers-repo 2>/dev/null || true
+        fi
+        if mountpoint -q /mnt 2>/dev/null; then
+            umount -R /mnt 2>/dev/null || true
+        fi
+        if [[ -e "/dev/mapper/${CRYPT_NAME}" ]]; then
+            cryptsetup close "$CRYPT_NAME" 2>/dev/null || true
+        fi
+        if [[ -n "$MEDIA_MOUNT_TEMP" ]] && mountpoint -q "$MEDIA_MOUNT_TEMP" 2>/dev/null; then
+            umount "$MEDIA_MOUNT_TEMP" 2>/dev/null || true
+        fi
+        echo ""
+        echo "Installation failed (exit code ${rc}). Full log saved at: ${LOG_FILE}"
+    else
+        if [[ -n "$MEDIA_MOUNT_TEMP" ]] && mountpoint -q "$MEDIA_MOUNT_TEMP" 2>/dev/null; then
+            umount "$MEDIA_MOUNT_TEMP" 2>/dev/null || true
+        fi
+    fi
+}
+trap cleanup EXIT
+
+if (( EUID != 0 )); then
+    echo "Please run as root."
+    exit 1
+fi
+
+has_gum() { command -v gum >/dev/null 2>&1; }
+
+# --- Locate ISO payload (/cachyos/rootfs.sfs + drivers-repo) ---
+find_install_media() {
+    if [[ -f /run/archiso/bootmnt/cachyos/rootfs.sfs ]]; then
+        echo "/run/archiso/bootmnt/cachyos"
+        return 0
+    fi
+
+    # Fallback if booted with copytoram=y (archiso unmounts /run/archiso/bootmnt)
+    local dev mnt="/run/cachyos-media"
+    mkdir -p "$mnt"
+    while IFS= read -r dev; do
+        [[ -b "$dev" ]] || continue
+        if mount -o ro "$dev" "$mnt" 2>/dev/null; then
+            if [[ -f "${mnt}/cachyos/rootfs.sfs" ]]; then
+                MEDIA_MOUNT_TEMP="$mnt"
+                echo "${mnt}/cachyos"
+                return 0
+            fi
+            umount "$mnt" 2>/dev/null || true
+        fi
+    done < <(blkid -o device -t LABEL_PATTERN="COS_FAST_*" 2>/dev/null; lsblk -pno NAME,TYPE | awk '$2=="part"||$2=="disk"||$2=="rom"{print $1}')
+
+    return 1
+}
+
+MEDIA_DIR="$(find_install_media || true)"
+if [[ -z "$MEDIA_DIR" || ! -f "${MEDIA_DIR}/rootfs.sfs" ]]; then
+    echo "ERROR: Could not locate CachyOS offline image (/cachyos/rootfs.sfs)."
+    echo "If you booted with copytoram=y, ensure the install USB/ISO remains attached."
+    exit 1
+fi
+
+DRIVERS_REPO="${MEDIA_DIR}/drivers-repo"
+
+# Defaults for image metadata (overridden by meta.env)
+BUILD_DESKTOP="COSMIC"
+BUILD_TIER="x86_64"
+BUILD_DATE="unknown"
+PKG_COUNT="unknown"
+DM_SERVICE="cosmic-greeter.service"
+KERNEL_PKG="linux-cachyos"
+
+load_safe_kv() {
+    local file="$1"
+    shift
+    local allowed=" $* "
+    [[ -f "$file" ]] || return 0
+    local line key val
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        if [[ "$line" =~ ^[[:space:]]*([A-Z0-9_]+)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+            key="${BASH_REMATCH[1]}"
+            val="${BASH_REMATCH[2]}"
+            val="${val#\"}" ; val="${val%\"}"
+            val="${val#\'}" ; val="${val%\'}"
+            if [[ "$allowed" == *" ${key} "* ]]; then
+                # Only apply if not already set in environment
+                if [[ -z "${!key:-}" ]]; then
+                    printf -v "$key" '%s' "$val"
+                fi
+            fi
+        fi
+    done < "$file"
+}
+
+# Load build metadata (always overrides defaults)
+if [[ -f "${MEDIA_DIR}/meta.env" ]]; then
+    while IFS='=' read -r k v; do
+        [[ -z "$k" || "$k" =~ ^# ]] && continue
+        v="${v#\"}" ; v="${v%\"}"
+        case "$k" in
+            BUILD_DESKTOP|BUILD_TIER|BUILD_DATE|PKG_COUNT|DM_SERVICE|KERNEL_PKG)
+                printf -v "$k" '%s' "$v" ;;
+        esac
+    done < "${MEDIA_DIR}/meta.env"
+fi
+
+# Load optional quick-reinstall preset (non-secret defaults from USB or /tmp)
+for preset in "${MEDIA_DIR}/cachyos-preset.env" "/run/archiso/bootmnt/cachyos-preset.env" "/tmp/cachyos-preset.env"; do
+    load_safe_kv "$preset" CACHYOS_KEYMAP CACHYOS_TZ CACHYOS_USER CACHYOS_HOSTNAME CACHYOS_SHELL CACHYOS_LUKS CACHYOS_DISK
+done
+
+banner() {
+    [[ -t 1 ]] && clear || true
+    if has_gum && [[ -t 1 ]]; then
+        gum style \
+            --foreground 39 --border-foreground 39 --border double \
+            --align center --width 68 --margin "1 2" --padding "1 2" \
+            "CachyOS Fast Offline Installer" \
+            "${BUILD_DESKTOP} · Btrfs + Snapper · Limine · Mainline CachyOS (${BUILD_TIER})"
+    else
+        echo "===================================================================="
+        echo "  CachyOS Fast Offline Installer (${BUILD_DESKTOP} · Btrfs · Limine)"
+        echo "===================================================================="
+    fi
+}
+
+step_msg() {
+    echo ""
+    echo "==> $*"
+}
+
+part_path() {
+    local disk="$1" num="$2"
+    if [[ "$disk" =~ [0-9]$ ]]; then
+        echo "${disk}p${num}"
+    else
+        echo "${disk}${num}"
+    fi
+}
+
+# Detect physical disk(s) backing the live ISO/USB so we NEVER offer to wipe them
+get_boot_disks() {
+    local mnt src backing
+    declare -A seen=()
+    for mnt in /run/archiso/bootmnt /run/archiso/img_dev /run/cachyos-media; do
+        mountpoint -q "$mnt" 2>/dev/null || continue
+        src="$(findmnt -no SOURCE "$mnt" 2>/dev/null | head -n1 || true)"
+        [[ -n "$src" ]] || continue
+        # If mounted from a loop device, also trace its backing file's mountpoint
+        if [[ "$src" == /dev/loop* ]]; then
+            backing="$(losetup -no BACK-FILE "$src" 2>/dev/null || true)"
+            if [[ -n "$backing" ]]; then
+                src="$(df -P "$backing" 2>/dev/null | awk 'NR==2{print $1}' || true)"
+            fi
+        fi
+        if [[ -b "$src" ]]; then
+            while IFS= read -r disk; do
+                [[ -n "$disk" ]] && seen["/dev/${disk}"]=1
+            done < <(lsblk -ns -o NAME,TYPE "$src" 2>/dev/null | awk '$2=="disk"{print $1}')
+        fi
+    done
+    printf '%s\n' "${!seen[@]}"
+}
+
+detect_cachyos_arch_tier() {
+    local ld_help cpuinfo
+    ld_help="$(/usr/lib/ld-linux-x86-64.so.2 --help 2>/dev/null || true)"
+    cpuinfo="$(cat /proc/cpuinfo 2>/dev/null || true)"
+
+    if grep -q "x86-64-v4 (supported" <<<"$ld_help"; then
+        if grep -q "AuthenticAMD" <<<"$cpuinfo" && grep -qw "avx512f" <<<"$cpuinfo"; then
+            echo "znver4"
+        else
+            echo "v4"
+        fi
+    elif grep -q "x86-64-v3 (supported" <<<"$ld_help"; then
+        echo "v3"
+    else
+        echo "base"
+    fi
+}
+
+write_target_pacman_conf() {
+    local target_conf="$1"
+    local tier="$2"
+    local extra_repos=""
+
+    case "$tier" in
+        znver4)
+            extra_repos='[cachyos-znver4]
+Include = /etc/pacman.d/cachyos-v4-mirrorlist
+
+[cachyos-core-znver4]
+Include = /etc/pacman.d/cachyos-v4-mirrorlist
+
+[cachyos-extra-znver4]
+Include = /etc/pacman.d/cachyos-v4-mirrorlist
+
+'
+            ;;
+        v4)
+            extra_repos='[cachyos-v4]
+Include = /etc/pacman.d/cachyos-v4-mirrorlist
+
+[cachyos-core-v4]
+Include = /etc/pacman.d/cachyos-v4-mirrorlist
+
+[cachyos-extra-v4]
+Include = /etc/pacman.d/cachyos-v4-mirrorlist
+
+'
+            ;;
+        v3)
+            extra_repos='[cachyos-v3]
+Include = /etc/pacman.d/cachyos-v3-mirrorlist
+
+[cachyos-core-v3]
+Include = /etc/pacman.d/cachyos-v3-mirrorlist
+
+[cachyos-extra-v3]
+Include = /etc/pacman.d/cachyos-v3-mirrorlist
+
+'
+            ;;
+        *)
+            extra_repos=""
+            ;;
+    esac
+
+    cat > "$target_conf" <<EOF
+#
+# /etc/pacman.conf - Official CachyOS Mainline Repositories
+#
+[options]
+HoldPkg     = pacman glibc
+Architecture = auto
+Color
+ILoveCandy
+CheckSpace
+VerbosePkgLists
+DisableDownloadTimeout
+ParallelDownloads = 10
+DownloadUser = alpm
+
+SigLevel    = Required DatabaseOptional
+LocalFileSigLevel = Optional
+
+${extra_repos}[cachyos]
+Include = /etc/pacman.d/cachyos-mirrorlist
+
+[core]
+Include = /etc/pacman.d/mirrorlist
+
+[extra]
+Include = /etc/pacman.d/mirrorlist
+
+[multilib]
+Include = /etc/pacman.d/mirrorlist
+EOF
+}
+
+# ==============================================================================
+# INTERACTIVE CONFIGURATION (Runs directly on real TTY — full gum rendering!)
+# ==============================================================================
+banner
+
+mapfile -t BOOT_DISKS < <(get_boot_disks)
+is_boot_disk() {
+    local candidate="$1" b
+    for b in "${BOOT_DISKS[@]}"; do
+        [[ "$candidate" == "$b" ]] && return 0
+    done
+    return 1
+}
+
+# --- 1. Target Disk ---
+if [[ -z "${CACHYOS_DISK:-}" ]]; then
+    DISKS=()
+    while IFS= read -r line; do
+        dev="${line%% *}"
+        [[ -z "$dev" ]] && continue
+        is_boot_disk "$dev" && continue
+        DISKS+=("$line")
+    done < <(lsblk -dpno NAME,SIZE,TRAN,MODEL | grep -vE '^/dev/(loop|sr|ram|fd|zram)' | sed 's/  */ /g')
+
+    if (( ${#DISKS[@]} == 0 )); then
+        echo "ERROR: No eligible target disks found (live boot media excluded)."
+        exit 1
+    fi
+    DISK_CHOICE=$(printf '%s\n' "${DISKS[@]}" | gum choose --header "1/4  Select target drive (ALL DATA WILL BE WIPED):")
+    DISK="${DISK_CHOICE%% *}"
+else
+    DISK="$CACHYOS_DISK"
+fi
+
+if [[ ! -b "$DISK" ]]; then
+    echo "ERROR: '$DISK' is not a valid block device."
+    exit 1
+fi
+if is_boot_disk "$DISK"; then
+    echo "ERROR: Refusing to wipe '$DISK' because it backs the running live installer!"
+    exit 1
+fi
+
+DISK_BYTES="$(blockdev --getsize64 "$DISK")"
+DISK_GIB=$(( DISK_BYTES / 1073741824 ))
+if (( DISK_GIB < 12 )); then
+    echo "ERROR: Target disk '$DISK' is only ${DISK_GIB} GiB (minimum 12 GiB required)."
+    exit 1
+fi
+if (( DISK_GIB >= 40 )); then
+    ESP_SIZE="+4G"
+    ESP_LABEL="4 GiB"
+else
+    ESP_SIZE="+2G"
+    ESP_LABEL="2 GiB"
+fi
+
+# --- 2. Disk Encryption (LUKS2) ---
+USE_LUKS=0
+LUKS_PASS=""
+if [[ -z "${CACHYOS_LUKS:-}" ]]; then
+    if gum confirm --default=yes "2/4  Enable LUKS2 full-disk encryption (recommended)?"; then
+        USE_LUKS=1
+    fi
+else
+    [[ "${CACHYOS_LUKS}" == "1" || "${CACHYOS_LUKS}" == "yes" ]] && USE_LUKS=1
+fi
+
+if (( USE_LUKS )); then
+    if [[ -n "${CACHYOS_LUKS_PASS:-}" ]]; then
+        LUKS_PASS="$CACHYOS_LUKS_PASS"
+    else
+        while true; do
+            p1=$(gum input --password --header "Enter LUKS2 disk encryption passphrase:")
+            p2=$(gum input --password --header "Confirm LUKS2 disk encryption passphrase:")
+            if [[ -z "$p1" ]]; then
+                gum style --foreground 196 "Passphrase cannot be empty."
+            elif [[ "$p1" != "$p2" ]]; then
+                gum style --foreground 196 "Passphrases do not match. Try again."
+            else
+                LUKS_PASS="$p1"
+                break
+            fi
+        done
+    fi
+fi
+
+# --- 3. User, Password & Hostname ---
+if [[ -z "${CACHYOS_USER:-}" ]]; then
+    while true; do
+        USERNAME=$(gum input --header "3/4  Username (lowercase):" --placeholder "user" --value "user")
+        if [[ "$USERNAME" =~ ^[a-z_][a-z0-9_-]*$ && "$USERNAME" != "root" ]]; then
+            break
+        fi
+        gum style --foreground 196 "Invalid username. Use lowercase letters, digits, '-' or '_'."
+    done
+else
+    USERNAME="$CACHYOS_USER"
+    if [[ ! "$USERNAME" =~ ^[a-z_][a-z0-9_-]*$ || "$USERNAME" == "root" ]]; then
+        echo "ERROR: Invalid CACHYOS_USER '${USERNAME}'."
+        exit 1
+    fi
+fi
+
+if [[ -z "${CACHYOS_PASS:-}" ]]; then
+    while true; do
+        u1=$(gum input --password --header "Password for '${USERNAME}' (also set for root):")
+        u2=$(gum input --password --header "Confirm password for '${USERNAME}':")
+        if [[ -z "$u1" ]]; then
+            gum style --foreground 196 "Password cannot be empty."
+        elif [[ "$u1" != "$u2" ]]; then
+            gum style --foreground 196 "Passwords do not match. Try again."
+        else
+            USER_PASS="$u1"
+            break
+        fi
+    done
+else
+    USER_PASS="$CACHYOS_PASS"
+fi
+
+if [[ -z "${CACHYOS_HOSTNAME:-}" ]]; then
+    while true; do
+        HOSTNAME=$(gum input --header "Hostname:" --placeholder "cachyos" --value "cachyos")
+        if [[ "$HOSTNAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*$ ]]; then
+            break
+        fi
+        gum style --foreground 196 "Invalid hostname."
+    done
+else
+    HOSTNAME="$CACHYOS_HOSTNAME"
+    if [[ ! "$HOSTNAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*$ ]]; then
+        echo "ERROR: Invalid CACHYOS_HOSTNAME '${HOSTNAME}'."
+        exit 1
+    fi
+fi
+
+USER_SHELL="${CACHYOS_SHELL:-/bin/fish}"
+case "$USER_SHELL" in
+    fish|/bin/fish|/usr/bin/fish) USER_SHELL="/bin/fish" ;;
+    zsh|/bin/zsh|/usr/bin/zsh)    USER_SHELL="/bin/zsh" ;;
+    bash|/bin/bash|/usr/bin/bash) USER_SHELL="/bin/bash" ;;
+    *) USER_SHELL="/bin/fish" ;;
+esac
+
+# --- 4. Keyboard & Timezone ---
+if [[ -z "${CACHYOS_KEYMAP:-}" ]]; then
+    KEYMAP=$(gum choose --header "4/4  Keyboard layout (Enter for 'us'):" \
+        "us" "de" "uk" "fr" "es" "it" "pt" "br-abnt2" "Other (search all)")
+    if [[ "$KEYMAP" == "Other (search all)" ]]; then
+        KEYMAP=$(localectl list-keymaps | gum filter --placeholder "Search keymap (e.g. us, de-latin1)...")
+        KEYMAP="${KEYMAP:-us}"
+    fi
+else
+    KEYMAP="$CACHYOS_KEYMAP"
+fi
+loadkeys "$KEYMAP" 2>/dev/null || true
+
+if [[ -z "${CACHYOS_TZ:-}" ]]; then
+    TIMEZONE=$( (echo "UTC"; timedatectl list-timezones 2>/dev/null || find /usr/share/zoneinfo -maxdepth 2 -type f | sed 's|/usr/share/zoneinfo/||') | awk '!seen[$0]++' | gum filter --header "Timezone (Enter for UTC or type city):" --value "UTC")
+    TIMEZONE="${TIMEZONE:-UTC}"
+else
+    TIMEZONE="$CACHYOS_TZ"
+fi
+if [[ ! -f "/usr/share/zoneinfo/${TIMEZONE}" ]]; then
+    echo "WARNING: Timezone '${TIMEZONE}' not found, falling back to UTC."
+    TIMEZONE="UTC"
+fi
+
+IS_UEFI=0
+[[ -d /sys/firmware/efi/efivars ]] && IS_UEFI=1
+ARCH_TIER="$(detect_cachyos_arch_tier)"
+DISK_INFO="$(lsblk -dpno SIZE,MODEL "$DISK" | sed 's/  */ /g')"
+
+# --- Summary & Final Confirmation ---
+banner
+if has_gum && [[ -t 1 ]]; then
+    gum style --border rounded --border-foreground 212 --padding "1 2" --margin "0 2" \
+        "Target Disk : ${DISK} (${DISK_INFO})" \
+        "Boot Mode   : $( (( IS_UEFI )) && echo "UEFI (Limine, ${ESP_LABEL} ESP)" || echo "BIOS/GPT (Limine, ${ESP_LABEL} /boot)" )" \
+        "Filesystem  : Btrfs (zstd:1) + Snapper + Day-0 Clean Baseline" \
+        "Encryption  : $( (( USE_LUKS )) && echo 'LUKS2 (argon2id)' || echo 'None' )" \
+        "Desktop     : ${BUILD_DESKTOP} (${DM_SERVICE%.service}) · Image ${BUILD_DATE}" \
+        "Account     : ${USERNAME} @ ${HOSTNAME} (shell: ${USER_SHELL})" \
+        "Locale / TZ : Keymap ${KEYMAP} · Timezone ${TIMEZONE}" \
+        "Main Channel: Official CachyOS (${ARCH_TIER})"
+else
+    echo "  Target Disk : ${DISK} (${DISK_INFO})"
+    echo "  Boot Mode   : $( (( IS_UEFI )) && echo "UEFI (Limine, ${ESP_LABEL} ESP)" || echo "BIOS/GPT (Limine, ${ESP_LABEL} /boot)" )"
+    echo "  Encryption  : $( (( USE_LUKS )) && echo 'LUKS2 (argon2id)' || echo 'None' )"
+    echo "  Desktop     : ${BUILD_DESKTOP} (${DM_SERVICE%.service})"
+    echo "  Account     : ${USERNAME} @ ${HOSTNAME} (${USER_SHELL})"
+    echo "  Locale / TZ : ${KEYMAP} / ${TIMEZONE} | Channel: CachyOS (${ARCH_TIER})"
+fi
+
+if [[ "${CACHYOS_AUTO_CONFIRM:-0}" != "1" ]]; then
+    if ! gum confirm --default=no --affirmative="WIPE & INSTALL" --negative="Abort" \
+        "Proceed to wipe ${DISK} and install CachyOS?"; then
+        echo "Aborted by user."
+        exit 0
+    fi
+fi
+
+# ==============================================================================
+# NON-INTERACTIVE INSTALL PIPELINE (Logged synchronously to LOG_FILE)
+# ==============================================================================
+run_install() {
+    step_msg "1/6 Partitioning ${DISK} & creating Btrfs subvolumes..."
+    umount -R /mnt 2>/dev/null || true
+    swapoff -a 2>/dev/null || true
+    cryptsetup close "$CRYPT_NAME" 2>/dev/null || true
+    wipefs -af "$DISK"
+    sgdisk --zap-all "$DISK"
+
+    local root_type="8300"
+    (( USE_LUKS )) && root_type="8309"
+
+    local esp_part root_part
+    if (( IS_UEFI )); then
+        sgdisk -n "1:0:${ESP_SIZE}" -t 1:EF00 -c 1:"ESP" "$DISK"
+        sgdisk -n "2:0:0"           -t "2:${root_type}" -c 2:"CachyOS" "$DISK"
+        esp_part="$(part_path "$DISK" 1)"
+        root_part="$(part_path "$DISK" 2)"
+    else
+        sgdisk -n "1:0:+2M"         -t 1:EF02 -c 1:"BIOSBOOT" "$DISK"
+        sgdisk -n "2:0:${ESP_SIZE}" -t 2:EF00 -c 2:"ESP" "$DISK"
+        sgdisk -n "3:0:0"           -t "3:${root_type}" -c 3:"CachyOS" "$DISK"
+        esp_part="$(part_path "$DISK" 2)"
+        root_part="$(part_path "$DISK" 3)"
+    fi
+
+    partprobe "$DISK"
+    udevadm settle
+    local wait_i=0
+    while [[ ! -b "$esp_part" || ! -b "$root_part" ]] && (( wait_i < 20 )); do
+        sleep 0.25
+        wait_i=$((wait_i + 1))
+    done
+    [[ -b "$esp_part" && -b "$root_part" ]] || { echo "ERROR: Partition nodes did not appear."; return 1; }
+
+    mkfs.fat -F32 -n ESP "$esp_part"
+
+    local btrfs_dev luks_uuid=""
+    if (( USE_LUKS )); then
+        echo "    Formatting LUKS2 container (argon2id)..."
+        printf '%s' "$LUKS_PASS" | cryptsetup luksFormat \
+            --type luks2 --pbkdf argon2id --iter-time 1000 \
+            --batch-mode --key-file - "$root_part"
+        printf '%s' "$LUKS_PASS" | cryptsetup open --key-file - "$root_part" "$CRYPT_NAME"
+        btrfs_dev="/dev/mapper/${CRYPT_NAME}"
+        luks_uuid="$(blkid -s UUID -o value "$root_part")"
+    else
+        btrfs_dev="$root_part"
+    fi
+
+    mkfs.btrfs -f -L CachyOS "$btrfs_dev"
+    local btrfs_uuid
+    btrfs_uuid="$(blkid -s UUID -o value "$btrfs_dev")"
+
+    mount "$btrfs_dev" /mnt
+    local sub
+    for sub in @ @home @root @srv @cache @tmp @log; do
+        btrfs subvolume create "/mnt/${sub}" >/dev/null
+    done
+    umount /mnt
+
+    local btrfs_opts="noatime,compress=zstd:1,space_cache=v2"
+    mount -o "${btrfs_opts},subvol=@" "$btrfs_dev" /mnt
+    mkdir -p /mnt/{home,root,srv,var/cache,var/tmp,var/log,boot}
+    mount -o "${btrfs_opts},subvol=@home"  "$btrfs_dev" /mnt/home
+    mount -o "${btrfs_opts},subvol=@root"  "$btrfs_dev" /mnt/root
+    mount -o "${btrfs_opts},subvol=@srv"   "$btrfs_dev" /mnt/srv
+    mount -o "${btrfs_opts},subvol=@cache" "$btrfs_dev" /mnt/var/cache
+    mount -o "${btrfs_opts},subvol=@tmp"   "$btrfs_dev" /mnt/var/tmp
+    mount -o "${btrfs_opts},subvol=@log"   "$btrfs_dev" /mnt/var/log
+
+    step_msg "2/6 Extracting pre-built CachyOS ${BUILD_DESKTOP} image ($(nproc) threads)..."
+    if [[ "${CACHYOS_VERIFY_IMAGE:-0}" == "1" && -f "${MEDIA_DIR}/rootfs.sfs.sha256" ]]; then
+        echo "    Verifying SHA256 of rootfs.sfs..."
+        ( cd "$MEDIA_DIR" && sha256sum -c rootfs.sfs.sha256 )
+    fi
+    # Extract BEFORE mounting FAT32 /mnt/boot so strict xattr/mode restoration stays on Btrfs
+    unsquashfs -f -xattrs -strict-errors -processors "$(nproc)" -d /mnt "${MEDIA_DIR}/rootfs.sfs"
+
+    mkdir -p /mnt/boot
+    mount -o umask=0077 "$esp_part" /mnt/boot
+
+    step_msg "3/6 Detecting hardware & installing offline drivers (chwd in chroot)..."
+    if [[ -d "$DRIVERS_REPO" && -f "${DRIVERS_REPO}/cachyos-drivers.db.tar.gz" ]]; then
+        # Use /var/tmp/.cachyos-install (NOT /run, which arch-chroot overlays with host /run!)
+        local stage_in="/var/tmp/.cachyos-install"
+        local stage_out="/mnt${stage_in}"
+        mkdir -p "${stage_out}/drivers-repo" "${stage_out}/chwd-bin"
+        mount --bind "$DRIVERS_REPO" "${stage_out}/drivers-repo"
+
+        # Include [multilib] pointing to empty-multilib DB so chwd's check_on_multilib() keeps all lib32-* packages!
+        cat > "${stage_out}/pacman-drivers.conf" <<EOF
+[options]
+HoldPkg     = pacman glibc
+Architecture = x86_64
+Color
+CheckSpace
+SigLevel    = Optional TrustAll
+LocalFileSigLevel = Optional
+
+[cachyos-drivers]
+SigLevel = Optional TrustAll
+Server = file://${stage_in}/drivers-repo
+
+[multilib]
+SigLevel = Optional TrustAll
+Server = file://${stage_in}/drivers-repo/empty-multilib
+EOF
+
+        # Suppress premature mkinitcpio runs during chwd (limine-mkinitcpio runs ONCE in step 5)
+        cat > "${stage_out}/chwd-bin/mkinitcpio" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+        chmod 755 "${stage_out}/chwd-bin/mkinitcpio"
+
+        local saved_hook=""
+        if [[ -f /mnt/etc/pacman.d/hooks/90-mkinitcpio-install.hook ]]; then
+            saved_hook="${stage_out}/90-mkinitcpio-install.hook.saved"
+            mv /mnt/etc/pacman.d/hooks/90-mkinitcpio-install.hook "$saved_hook"
+        fi
+        ln -sf /dev/null /mnt/etc/pacman.d/hooks/90-mkinitcpio-install.hook
+
+        # Sync local offline driver DBs before chwd (chwd calls pacman -S without -y)
+        arch-chroot /mnt pacman --config "${stage_in}/pacman-drivers.conf" -Sy --noconfirm
+
+        local chwd_ok=0
+        if arch-chroot /mnt env PATH="${stage_in}/chwd-bin:/usr/local/sbin:/usr/local/bin:/usr/bin" \
+            chwd -a --pmconfig "${stage_in}/pacman-drivers.conf" --pmcachedir "${stage_in}/drivers-repo"; then
+            chwd_ok=1
+        else
+            echo "    Full chwd pass encountered an unbundled non-GPU profile; retrying GPU class (0300)..."
+            if arch-chroot /mnt env PATH="${stage_in}/chwd-bin:/usr/local/sbin:/usr/local/bin:/usr/bin" \
+                chwd -a 0300 --pmconfig "${stage_in}/pacman-drivers.conf" --pmcachedir "${stage_in}/drivers-repo"; then
+                chwd_ok=1
+            fi
+        fi
+
+        if (( ! chwd_ok )); then
+            echo "    chwd fallback: installing universal Mesa + Vulkan drivers offline..."
+            arch-chroot /mnt pacman --config "${stage_in}/pacman-drivers.conf" --cachedir "${stage_in}/drivers-repo" \
+                --needed --noconfirm -S mesa lib32-mesa vulkan-icd-loader lib32-vulkan-icd-loader \
+                vulkan-radeon lib32-vulkan-radeon vulkan-intel lib32-vulkan-intel vulkan-swrast
+        fi
+
+        # Restore mkinitcpio pacman hook, clean temporary offline sync DBs, unmount drivers repo
+        rm -f /mnt/etc/pacman.d/hooks/90-mkinitcpio-install.hook
+        if [[ -n "$saved_hook" && -f "$saved_hook" ]]; then
+            mv "$saved_hook" /mnt/etc/pacman.d/hooks/90-mkinitcpio-install.hook
+        fi
+        rm -rf /mnt/var/lib/pacman/sync/cachyos-drivers.db \
+               /mnt/var/lib/pacman/sync/multilib.db
+        umount -R "${stage_out}/drivers-repo"
+        rm -rf "${stage_out}"
+    else
+        echo "    WARNING: Offline drivers repo not found; skipping chwd."
+    fi
+
+    step_msg "4/6 Configuring fstab, locale, firewall, CachyOS repos & user account..."
+    genfstab -U /mnt > /mnt/etc/fstab
+    if ! grep -q '^tmpfs[[:space:]]\+/tmp' /mnt/etc/fstab; then
+        echo "tmpfs /tmp tmpfs defaults,noatime,mode=1777 0 0" >> /mnt/etc/fstab
+    fi
+
+    echo "$HOSTNAME" > /mnt/etc/hostname
+    cat > /mnt/etc/hosts <<EOF
+127.0.0.1   localhost
+::1         localhost
+127.0.1.1   ${HOSTNAME}.localdomain ${HOSTNAME}
+EOF
+
+    echo "KEYMAP=${KEYMAP}" > /mnt/etc/vconsole.conf
+    echo "LANG=en_US.UTF-8" > /mnt/etc/locale.conf
+
+    local mk_hooks limine_cmdline
+    if (( USE_LUKS )); then
+        mk_hooks="HOOKS=(base systemd autodetect microcode modconf kms keyboard sd-vconsole plymouth block sd-encrypt filesystems)"
+        limine_cmdline="quiet nowatchdog splash rw rd.luks.name=${luks_uuid}=${CRYPT_NAME} root=/dev/mapper/${CRYPT_NAME} rootflags=subvol=/@"
+    else
+        mk_hooks="HOOKS=(base systemd autodetect microcode modconf kms keyboard sd-vconsole plymouth block filesystems)"
+        limine_cmdline="quiet nowatchdog splash rw rootflags=subvol=/@ root=UUID=${btrfs_uuid}"
+    fi
+    sed -i "s|^HOOKS=.*|${mk_hooks}|" /mnt/etc/mkinitcpio.conf
+
+    # Required by limine-snapper-sync so read-only Btrfs snapshots boot cleanly with overlayfs
+    mkdir -p /mnt/etc/mkinitcpio.conf.d
+    cat > /mnt/etc/mkinitcpio.conf.d/10-limine-snapper-sync.conf <<'EOF'
+# Necessary for booting read-only Limine/Snapper Btrfs snapshots via overlayfs
+HOOKS+=(sd-btrfs-overlayfs)
+EOF
+
+    cat > /mnt/etc/default/limine <<EOF
+ESP_PATH="/boot"
+KERNEL_CMDLINE[default]+="${limine_cmdline}"
+BOOT_ORDER="*, *lts, *fallback, Snapshots"
+EOF
+
+    mkdir -p /mnt/etc/plymouth
+    cat > /mnt/etc/plymouth/plymouthd.conf <<'EOF'
+[Daemon]
+UseSimpledrm=1
+Theme=cachyos
+EOF
+
+    # Enable sudo for wheel group
+    mkdir -p /mnt/etc/sudoers.d
+    cat > /mnt/etc/sudoers.d/10-wheel <<'EOF'
+%wheel ALL=(ALL:ALL) ALL
+EOF
+    chmod 440 /mnt/etc/sudoers.d/10-wheel
+
+    # Actually activate UFW firewall (package default ships ENABLED=no)
+    if [[ -f /mnt/etc/ufw/ufw.conf ]]; then
+        sed -i 's/^ENABLED=no/ENABLED=yes/' /mnt/etc/ufw/ufw.conf
+    fi
+
+    # Uncomment HTTPS mirrors and write official CachyOS mainline pacman.conf for target CPU tier
+    sed -E -i 's/^#(Server = https:)/\1/g' /mnt/etc/pacman.d/mirrorlist 2>/dev/null || true
+    write_target_pacman_conf /mnt/etc/pacman.conf "$ARCH_TIER"
+
+    # Record installed tier info for cachyos-sync-tier helper
+    cat > /mnt/etc/cachyos-fast-install.env <<EOF
+INSTALL_DATE="$(date -Iseconds)"
+IMAGE_BUILD_DATE="${BUILD_DATE}"
+IMAGE_BUILD_TIER="${BUILD_TIER}"
+TARGET_CPU_TIER="${ARCH_TIER}"
+DESKTOP="${BUILD_DESKTOP}"
+EOF
+
+    # Create user & set passwords safely outside heredoc (safe for ALL password characters)
+    arch-chroot /mnt useradd -m -G wheel,video,audio,storage,optical,network -s "$USER_SHELL" "$USERNAME"
+    printf 'root:%s\n%s:%s\n' "$USER_PASS" "$USERNAME" "$USER_PASS" | arch-chroot /mnt chpasswd
+
+    step_msg "5/6 Installing Limine, building initramfs, creating Day-0 snapshot & GPG keys (parallel)..."
+    arch-chroot /mnt env \
+        TIMEZONE="$TIMEZONE" \
+        IS_UEFI="$IS_UEFI" \
+        DISK="$DISK" \
+        DM_SERVICE="$DM_SERVICE" \
+        /bin/bash -euo pipefail <<'CHROOT_EOF'
+# Fresh unique machine-id per installation
+systemd-machine-id-setup
+
+ln -sf "/usr/share/zoneinfo/${TIMEZONE}" /etc/localtime
+hwclock --systohc
+
+# Generate fresh unique local pacman GPG master key in parallel with Limine/mkinitcpio
+(
+    pacman-key --init
+    pacman-key --populate archlinux cachyos
+) >/tmp/pacman-key-init.log 2>&1 &
+KEYRING_PID=$!
+
+# Configure Snapper root config idempotently
+if [[ ! -f /etc/snapper/configs/root ]]; then
+    snapper --no-dbus -c root create-config -t cachyos-root /
+fi
+
+# Install Limine bootloader (UEFI NVRAM + fallback EFI binary, or BIOS GPT)
+if (( IS_UEFI )); then
+    limine-install --fallback || limine-install --no-efi-register --fallback
+else
+    mkdir -p /boot/limine
+    cp /usr/share/limine/limine-bios.sys /boot/limine/
+    limine bios-install "${DISK}"
+fi
+
+# Build final initramfs & generate /boot/limine.conf ONCE
+limine-mkinitcpio
+
+# Create pinned Day-0 Clean-State Baseline snapshot for instant future resets
+snapper --no-dbus -c root create --description "Fresh CachyOS Install Baseline" --cleanup-algorithm "" || true
+limine-snapper-sync || true
+
+# Enable standard CachyOS + Desktop services
+for svc in \
+    NetworkManager.service \
+    "${DM_SERVICE}" \
+    bluetooth.service \
+    avahi-daemon.service \
+    power-profiles-daemon.service \
+    switcheroo-control.service \
+    ananicy-cpp.service \
+    systemd-oomd.service \
+    systemd-resolved.service \
+    systemd-timesyncd.service \
+    ufw.service \
+    fstrim.timer \
+    snapper-cleanup.timer \
+    limine-snapper-sync.service \
+    cachyos-rate-mirrors.timer; do
+    systemctl enable "$svc"
+done
+
+# Optional hardware/distro units (chwd itself enables nvidia-powerd/vboxservice/vmtoolsd as needed)
+for opt_svc in cachyos-iw-set-regdomain.path qemu-guest-agent.service; do
+    if [[ -e "/usr/lib/systemd/system/${opt_svc}" ]]; then
+        systemctl enable "$opt_svc" 2>/dev/null || true
+    fi
+done
+
+echo "    Waiting for fresh pacman GPG keyring initialization..."
+if ! wait "$KEYRING_PID"; then
+    cat /tmp/pacman-key-init.log >&2
+    rm -f /tmp/pacman-key-init.log
+    exit 1
+fi
+rm -f /tmp/pacman-key-init.log
+CHROOT_EOF
+
+    step_msg "6/6 Flushing buffers & unmounting cleanly..."
+    sync
+    umount -R /mnt
+    if (( USE_LUKS )); then
+        cryptsetup close "$CRYPT_NAME"
+    fi
+}
+
+START_TS=$(date +%s)
+: > "$LOG_FILE"
+run_install 2>&1 | tee -a "$LOG_FILE"
+ELAPSED=$(( $(date +%s) - START_TS ))
+
+# ==============================================================================
+# COMPLETION SCREEN (Back on real TTY — gum renders cleanly!)
+# ==============================================================================
+banner
+if has_gum && [[ -t 1 ]]; then
+    gum style --foreground 82 --border rounded --border-foreground 82 --padding "1 2" --margin "0 2" \
+        "Installation complete in ${ELAPSED} seconds!" \
+        "" \
+        "Main Channel : Official CachyOS (${ARCH_TIER})" \
+        "Desktop      : ${BUILD_DESKTOP} (${DM_SERVICE%.service})" \
+        "Snapshot     : Day-0 'Fresh CachyOS Install Baseline' created" \
+        "First Boot   : Run 'sudo cachyos-sync-tier' once online" \
+        "Fast Reset   : Run 'sudo cachyos-baseline restore' anytime (no USB needed!)"
+else
+    echo ""
+    echo "Installation complete in ${ELAPSED} seconds!"
+    echo "  - Channel  : Official CachyOS (${ARCH_TIER})"
+    echo "  - Desktop  : ${BUILD_DESKTOP}"
+    echo "  - Snapshot : Day-0 'Fresh CachyOS Install Baseline' created"
+    echo "  - Next     : Reboot, remove USB, and run 'sudo cachyos-sync-tier' once online."
+fi
+echo ""
+
+if [[ "${CACHYOS_NO_REBOOT:-0}" != "1" ]]; then
+    if gum confirm --default=yes "Reboot now?"; then
+        reboot
+    fi
+fi

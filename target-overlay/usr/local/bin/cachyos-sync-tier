@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# cachyos-sync-tier: First-boot & maintenance helper for CachyOS Fast Installs.
+# Updates from official mainline CachyOS repos and optionally optimizes all native
+# packages to your CPU's highest supported CachyOS microarchitecture tier.
+set -Eeuo pipefail
+
+if (( EUID != 0 )); then
+    exec sudo "$0" "$@"
+fi
+
+RATE_MIRRORS=0
+REINSTALL_TIER=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --rate-mirrors)   RATE_MIRRORS=1 ;;
+        --reinstall-tier) REINSTALL_TIER=1 ;;
+        -h|--help)
+            cat <<'EOF'
+Usage: sudo cachyos-sync-tier [OPTIONS]
+
+Updates your system from official mainline CachyOS repositories.
+
+Options:
+  --rate-mirrors    Run cachyos-rate-mirrors before updating
+  --reinstall-tier  Reinstall all native packages so unchanged packages switch
+                    immediately from universal x86_64 to your CPU's CachyOS tier
+                    (znver4 / x86-64-v4 / x86-64-v3)
+EOF
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            exit 1
+            ;;
+    esac
+done
+
+if (( RATE_MIRRORS )) && command -v cachyos-rate-mirrors >/dev/null 2>&1; then
+    echo "==> Ranking CachyOS & Arch mirrors..."
+    cachyos-rate-mirrors
+fi
+
+echo "==> Syncing & updating from official mainline CachyOS channel..."
+pacman -Syu
+
+if (( REINSTALL_TIER )); then
+    echo "==> Reinstalling native packages to switch immediately to CPU-optimized tier..."
+    pacman -Qqn | pacman -S --noconfirm -
+else
+    if [[ -f /etc/cachyos-fast-install.env ]]; then
+        # shellcheck disable=SC1091
+        source /etc/cachyos-fast-install.env
+        if [[ "${IMAGE_BUILD_TIER:-x86_64}" == "x86_64" && "${TARGET_CPU_TIER:-base}" != "base" ]]; then
+            echo ""
+            echo "Tip: Your CPU supports CachyOS '${TARGET_CPU_TIER}' repos (already enabled in /etc/pacman.conf)."
+            echo "     Future updates pull '${TARGET_CPU_TIER}' automatically, or run:"
+            echo "       sudo cachyos-sync-tier --reinstall-tier"
+            echo "     to switch all existing packages right now."
+        fi
+    fi
+fi

@@ -1,0 +1,20 @@
+# Build outputs and caches
+out/
+work/
+pkg-cache/
+
+# Generated images and checksums
+*.iso
+*.iso.sha256
+*.sfs
+*.sfs.sha256
+*.pkg.tar.*
+*.db
+*.db.tar.*
+*.files
+*.files.tar.*
+
+# Local preset overrides and logs
+cachyos-preset.env
+*.log
+.DS_Store

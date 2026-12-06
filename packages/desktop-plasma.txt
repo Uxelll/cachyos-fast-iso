@@ -1,0 +1,26 @@
+# KDE Plasma Desktop Stack (CachyOS Default Alternative)
+ark
+bluedevil
+breeze
+breeze-gtk
+cachyos-kde-settings
+dolphin
+kate
+kde-gtk-config
+kdeplasma-addons
+kinfocenter
+konsole
+kscreen
+kwallet-pam
+kwayland-integration
+kwrited
+plasma-desktop
+plasma-nm
+plasma-pa
+plasma-systemmonitor
+plasma-workspace
+powerdevil
+sddm
+sddm-kcm
+spectacle
+xdg-desktop-portal-kde
